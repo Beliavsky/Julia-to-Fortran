@@ -379,7 +379,7 @@ def promote(a, b):
 FLOAT_NAMES = {"Float64", "Float32", "Float16", "AbstractFloat", "Real", "Number",
                "BigFloat", "Any"}
 INT_NAMES = {"Int", "Int64", "Int32", "Int16", "Int8", "UInt", "UInt64", "UInt32",
-             "Integer", "Signed", "Unsigned", "Csize_t", "Cint"}
+             "Integer", "Signed", "Unsigned", "Csize_t", "Cint", "BlasInt"}
 VEC_NAMES = {"Vector", "AbstractVector", "DenseVector", "StridedVector", "SubArray"}
 MAT_NAMES = {"Matrix", "AbstractMatrix", "DenseMatrix", "StridedMatrix", "Symmetric"}
 ARR_NAMES = {"Array", "AbstractArray", "DenseArray", "StridedArray"}
@@ -475,6 +475,7 @@ class Proc:
         self.grown = set()      # params that need to be allocatable
         self.elemental = False
         self.generic = None     # generic name if one of several methods
+        self.ctor_of = None     # Struct if this is a constructor of it
         self.family = None      # Family if this method is a type-bound procedure
         self.self_type = None   # Fortran type name of its first argument then
         self.sig = None         # (dummies, signature declarations, result clause)
@@ -753,6 +754,8 @@ class Translator:
         self.structs = {}        # julia name -> Struct
         self.abstracts = {}      # julia name -> Abstract
         self.families = {}       # julia function name -> Family
+        self.type_aliases = {}   # julia name -> type expression (const T = Float64)
+        self.enums = {}          # enum type name -> [value names]
         self.consts = {}         # julia name -> (fname, node, file, line)
         self.module_name = None
         self.script = []         # (file, line, stmt)
@@ -829,7 +832,11 @@ class Translator:
             self.collect_struct(file, s, line)
         elif h == "const":
             inner = A(s)[0]
-            if is_expr(inner, "=") and is_sym(A(inner)[0]):
+            if is_expr(inner, "=") and is_sym(A(inner)[0]) and self.is_type_expr(A(inner)[1]):
+                # const DefaultFloat = Float64: a type alias
+                self.type_aliases[A(inner)[0]["s"]] = A(inner)[1]
+                self.items.append(("comment", "Julia type alias: " + self.source_line(file, line), file, line))
+            elif is_expr(inner, "=") and is_sym(A(inner)[0]):
                 jn = A(inner)[0]["s"]
                 self.consts[jn] = [None, A(inner)[1], file, line]
                 self.items.append(("const", jn, file, line))
@@ -864,6 +871,9 @@ class Translator:
                 rest = [a for a in A(s)[1:] if not is_line(a)]
                 self.collect_item(file, rest[0], line)
                 return
+            if m == "@enum":
+                self.collect_enum(file, [a for a in A(s)[1:] if not is_line(a)], line)
+                return
             self.script.append((file, line, s))
             self.items.append(("script", s, file, line))
         elif h == "call" and call_name(s) == "include":
@@ -887,7 +897,41 @@ class Translator:
             self.script.append((file, line, s))
             self.items.append(("script", s, file, line))
 
-    def collect_function(self, file, s, line):
+    def is_type_expr(self, n):
+        """True if n is plainly a type: Float64, Int, LinearAlgebra.BlasInt,
+        Vector{Float64}, or an earlier alias or struct."""
+        name = type_base_name(n)
+        if name is None:
+            return False
+        if is_expr(n, "curly"):
+            return name in VEC_NAMES | MAT_NAMES | ARR_NAMES or name in self.structs
+        return (name in FLOAT_NAMES or name in INT_NAMES or name in ("Bool", "String", "Char")
+                or name in self.type_aliases or name in self.structs or name in self.abstracts)
+
+    def collect_enum(self, file, args, line):
+        """@enum Color Red Green Blue  (or with a begin ... end block):
+        integer constants numbered from 0, and the enum type is an integer."""
+        if not args:
+            return
+        tname = type_base_name(A(args[0])[0]) if is_expr(args[0], "::") else type_base_name(args[0])
+        vals = []
+        for a in args[1:]:
+            for v in (real_stmts(a) if is_expr(a, "block") else [a]):
+                if is_sym(v):
+                    vals.append((v["s"], None))
+                elif is_expr(v, "=") and is_sym(A(v)[0]):
+                    vals.append((A(v)[0]["s"], A(v)[1]))
+        self.enums[tname] = [v for v, _ in vals]
+        self.type_aliases[tname] = {"s": "Int"}
+        k = 0
+        for v, val in vals:
+            if val is not None and is_int(val):
+                k = int(val["i"])
+            self.consts[v] = [None, {"i": str(k)}, file, line]
+            self.items.append(("const", v, file, line))
+            k += 1
+
+    def collect_function(self, file, s, line, ctor_of=None):
         sig, body = A(s)[0], (A(s)[1] if len(A(s)) > 1 else None)
         if body is None:
             self.items.append(("comment", "Julia: " + self.source_line(file, line), file, line))
@@ -926,7 +970,21 @@ class Translator:
             return
         if not is_expr(body, "block"):
             body = {"h": "block", "a": [{"ln": line}, body]}
+        if ctor_of is None and name in self.structs:
+            ctor_of = self.structs[name]
+            # Name(a, b) = Name{T}(a, b) only supplies the type parameter,
+            # which the translation fixes anyway: drop it
+            rs = real_stmts(body)
+            if len(rs) == 1:
+                r = A(rs[0])[0] if is_expr(rs[0], "return") else rs[0]
+                if is_expr(r, "call") and is_expr(A(r)[0], "curly") \
+                        and type_base_name(A(r)[0]) == name \
+                        and [jstr(a) for a in A(r)[1:]] == [q.jname for q in params]:
+                    self.items.append(("comment", "Julia outer constructor (only sets the type "
+                                       "parameter): " + self.source_line(file, line), file, line))
+                    return
         p = Proc(name, params, body, where, line, file)
+        p.ctor_of = ctor_of
         self.procs.setdefault(name, []).append(p)
         self.items.append(("proc", p, file, line))
 
@@ -959,25 +1017,37 @@ class Translator:
             name_node = A(name_node)[0]
         jname = name_node["s"]
         fields = []
-        inner_ctors = False
+        defaults = {}
+        ctors = []
+        fline = line
         for f in stmts_of(body):
             if is_line(f):
+                fline = f["ln"]
                 continue
+            if is_expr(f, "macrocall") and (qname(A(f)[0]) or "") in STRIP_MACROS:
+                rest = [a for a in A(f)[1:] if not is_line(a)]
+                f = rest[-1] if rest else f
             if is_expr(f, "::"):
                 fields.append((A(f)[0]["s"], A(f)[1]))
             elif is_sym(f):
                 fields.append((f["s"], None))
             elif is_expr(f, "=") and is_expr(A(f)[0], "::"):
-                fields.append((A(A(f)[0])[0]["s"], A(A(f)[0])[1]))   # @kwdef default
+                fn = A(A(f)[0])[0]["s"]
+                fields.append((fn, A(A(f)[0])[1]))   # @kwdef default
+                defaults[fn] = A(f)[1]
             elif is_expr(f, "=") and is_sym(A(f)[0]):
                 fields.append((A(f)[0]["s"], None))
-            elif is_expr(f, "function", "="):
-                inner_ctors = True
+                defaults[A(f)[0]["s"]] = A(f)[1]
+            elif is_expr(f, "function") or (is_expr(f, "=") and is_function_lhs(A(f)[0])):
+                ctors.append((f, fline))
         st = Struct(jname, fields, mutable is True, where, line, file)
-        st.inner_ctors = inner_ctors
+        st.inner_ctors = bool(ctors)
         st.parent = parent
+        st.defaults = defaults
         self.structs[jname] = st
         self.items.append(("struct", st, file, line))
+        for f, fl in ctors:
+            self.collect_function(file, f, fl, ctor_of=st)
 
     # ---- types
     def type_of_typenode(self, n, where):
@@ -988,6 +1058,8 @@ class Translator:
             s = n["s"]
             if s in where:
                 return where[s]
+            if s in self.type_aliases:
+                return self.type_of_typenode(self.type_aliases[s], where)
             if s in FLOAT_NAMES:
                 return REAL
             if s in INT_NAMES:
@@ -1821,7 +1893,11 @@ class Translator:
                     ctx.emit("return")
                 return
             rv = ctx.vars["#res"] if "#res" in ctx.vars else ctx.vars[p.result_jname]
-            if is_expr(val, "if"):
+            if is_new_call(val) and getattr(p, "ctor_of", None):
+                st = p.ctor_of
+                rv.ty = Ty("derived", 0, st.fname)
+                self.new_assign(ctx, rv.fname, st, split_call_args(val)[0])
+            elif is_expr(val, "if"):
                 # ternary return: expand into an if block
                 self.if_assign(ctx, val, lambda e: (setattr(rv, "ty", unify(rv.ty, e.ty)),
                                                     f"{rv.fname} = {convert_to(e, rv.ty).code}")[1])
@@ -2012,6 +2088,16 @@ class Translator:
             # chained assignment a = b = e
             self.assign(ctx, A(rhs)[0], A(rhs)[1])
             rhs = A(rhs)[0]
+        if is_sym(lhs) and is_new_call(rhs) and getattr(ctx.proc, "ctor_of", None):
+            st = ctx.proc.ctor_of
+            v = ctx.var(lhs["s"], Ty("derived", 0, st.fname))
+            self.new_assign(ctx, v.fname, st, split_call_args(rhs)[0])
+            return
+        if is_sym(rhs, "nothing") and is_expr(lhs, ".") and field_access(lhs):
+            t = self.expr(ctx, lhs)
+            if t.ty.rank > 0 or t.ty.poly or t.ty.base == "character":
+                ctx.emit(f"if (allocated({t.code})) deallocate({t.code})")
+                return
         # allocation forms
         if is_sym(lhs) or is_expr(lhs, "."):
             if self.alloc_assign(ctx, lhs, rhs):
@@ -2281,7 +2367,8 @@ class Translator:
     def is_type_node(self, n, where):
         if is_sym(n):
             s = n["s"]
-            return s in where or s in FLOAT_NAMES or s in INT_NAMES or s in ("Bool", "ComplexF64")
+            return (s in where or s in FLOAT_NAMES or s in INT_NAMES or s in ("Bool", "ComplexF64")
+                    or s in self.type_aliases)
         return is_expr(n, "curly")
 
     def dims_list(self, ctx, dims):
@@ -2316,7 +2403,12 @@ class Translator:
                 self.print_stmt(ctx, pos, newline=True)
                 ctx.emit("error stop")
             else:
-                ctx.emit(f"error stop {fstring(jstr(pos[0]) if pos else 'error')}")
+                # throw(DomainError(x, "message")): use the exception name and message
+                exc = pos[0] if pos else None
+                ename = call_name(exc) or (jstr(exc) if exc is not None else "error")
+                msgs = [a for a in A(exc)[1:] if is_str(a)] if is_expr(exc, "call") else []
+                text = f"{ename}: {msgs[0]}" if msgs else ename
+                ctx.emit(f"error stop {fstring(text)}")
             return
         if name in ("fill!",) and len(pos) == 2:
             a, v = self.expr(ctx, pos[0]), self.expr(ctx, pos[1])
@@ -2889,6 +2981,8 @@ class Translator:
                 return self.filled(ctx, el or REAL, pos[1:], "0")
             if base in self.structs:
                 name = base
+            elif base == "new" and ctx.proc is not None and getattr(ctx.proc, "ctor_of", None):
+                name = "new"
             elif base == "Ref":
                 return self.expr(ctx, pos[0]) if pos else E("j2f_todo_ref", UNK)
             else:
@@ -2900,19 +2994,15 @@ class Translator:
         if name in OPS or (name.startswith(".") and name[1:] in OPS):
             op = name[1:] if name.startswith(".") and name[1:] in OPS else name
             return self.operator(ctx, op, pos, dotted=name.startswith("."))
+        if name in self.structs:
+            return self.construct(ctx, self.structs[name], pos, kw)
+        if name == "new" and ctx.proc is not None and getattr(ctx.proc, "ctor_of", None):
+            st = ctx.proc.ctor_of
+            if len(pos) != len(st.fields):
+                ctx.todo(f"new() with {len(pos)} of the {len(st.fields)} fields of {st.jname}")
+            return self.structure_constructor(ctx, st, pos, [])
         if name in self.procs:
             return self.user_call(ctx, name, pos, kw)
-        if name in self.structs:
-            st = self.structs[name]
-            es = [self.expr(ctx, a) for a in pos]
-            codes = []
-            for (fj, _), e in zip(st.fields, es):
-                codes.append(convert_to(e, st.ftys.get(fj, UNK)).code)
-            if len(es) != len(st.fields):
-                ctx.todo(f"constructor {name} called with {len(es)} of {len(st.fields)} fields")
-            if kw:
-                ctx.todo(f"keyword constructor {name}")
-            return E(wrap_call(st.fname, codes, paren_args=True, single=True), Ty("derived", 0, st.fname))
         h = getattr(self, "f_" + BUILTIN_ALIASES.get(name, name).replace("!", "_b"), None)
         if h is not None:
             r = h(ctx, pos, kw)
@@ -2933,7 +3023,8 @@ class Translator:
                 t = REAL.r(t.rank)
             return E(f"{fname}({', '.join(e.code for e in es)})", t)
         where = ctx.proc.where if ctx.proc else {}
-        if name in where or name in FLOAT_NAMES or name in INT_NAMES or name == "Bool":
+        if name in where or name in FLOAT_NAMES or name in INT_NAMES or name == "Bool" \
+                or name in self.type_aliases:
             # conversion T(x)
             t = self.type_of_typenode({"s": name}, where) or REAL
             e = self.expr(ctx, pos[0]) if pos else E("0", INT)
@@ -2941,6 +3032,59 @@ class Translator:
         es = [self.expr(ctx, a) for a in pos]
         ctx.todo(f"unknown function {name}")
         return E(f"{translit(name)}({', '.join(e.code for e in es)})", UNK)
+
+    def construct(self, ctx, st, pos, kw):
+        """Name(args): a constructor function of the struct if one fits the
+        arguments, else the Fortran structure constructor."""
+        ctors = [m for m in self.procs.get(st.jname, []) if m.ctor_of is st]
+        npos = len(pos)
+
+        def fits(m):
+            ps = [p for p in m.params if not p.keyword]
+            return len([p for p in ps if p.default is None]) <= npos <= len(ps)
+        if ctors and (any(fits(m) for m in ctors) or st.inner_ctors):
+            e = self.user_call(ctx, st.jname, pos, kw)
+            return E(e.code, Ty("derived", 0, st.fname), e.prec)
+        return self.structure_constructor(ctx, st, pos, kw)
+
+    def structure_constructor(self, ctx, st, pos, kw):
+        """Fortran structure constructor Name_t(...). Keyword arguments name
+        components (as with @kwdef); a nothing argument leaves an allocatable
+        component unallocated, which needs the keyword form."""
+        items = list(zip([f for f, _ in st.fields], pos)) + list(kw)
+        use_kw = bool(kw) or any(is_sym(v, "nothing") for _, v in items)
+        codes = []
+        for fj, val in items:
+            if is_sym(val, "nothing"):
+                t = st.ftys.get(fj, UNK)
+                if not (t.rank > 0 or t.poly or t.base == "character"):
+                    ctx.todo(f"nothing for field {fj} of {st.jname}, which cannot be unallocated")
+                continue
+            if fj not in st.ftys:
+                ctx.todo(f"{st.jname} has no field {fj}")
+            e = convert_to(self.expr(ctx, val), st.ftys.get(fj, UNK))
+            codes.append(f"{st.fnames.get(fj, translit(fj))}={e.code}" if use_kw else e.code)
+        given = {fj for fj, _ in items}
+        missing = [fj for fj, _ in st.fields if fj not in given and fj not in st.defaults
+                   and not (st.ftys.get(fj, UNK).rank > 0 or st.ftys.get(fj, UNK).poly)]
+        if missing and (pos or kw):
+            ctx.todo(f"constructor {st.jname} without fields {', '.join(missing)}")
+        return E(wrap_call(st.fname, codes, paren_args=True, single=True), Ty("derived", 0, st.fname))
+
+    def new_assign(self, ctx, target, st, pos):
+        """target = new(a, b, ...) inside a constructor: assign the fields one by
+        one (a structure constructor could resolve to the constructor itself)."""
+        for (fj, _), val in zip(st.fields, pos):
+            if is_sym(val, "nothing"):
+                continue
+            e = convert_to(self.expr(ctx, val), st.ftys.get(fj, UNK))
+            comp = f"{target}%{st.fnames[fj]}"
+            if st.ftys.get(fj, UNK).poly and st.ftys[fj].rank == 0:
+                ctx.emit(f"allocate({comp}, source={e.code})")
+            else:
+                ctx.emit(f"{comp} = {e.code}")
+        if len(pos) < len(st.fields):
+            ctx.todo(f"new() sets only {len(pos)} of the {len(st.fields)} fields of {st.jname}")
 
     def proc_call(self, ctx, name, pos, kw, arg_es=None):
         """Callee and arguments for a call of translated procedure name:
@@ -3045,7 +3189,30 @@ class Translator:
         t = promote(a.ty, b.ty)
         return E(f"{paren(a, P_MUL)} * {paren(b, P_MUL + 0.5)}", t, P_MUL)
 
+    def nothing_test(self, ctx, op, an, bn):
+        """x === nothing / x !== nothing: present() for an optional argument
+        that defaults to nothing, allocated() for a Union{Nothing, X} field or
+        variable stored as allocatable; None if neither applies."""
+        if op not in ("===", "==", "!==", "!=", "≠"):
+            return None
+        if not (is_sym(an, "nothing") or is_sym(bn, "nothing")):
+            return None
+        other = bn if is_sym(an, "nothing") else an
+        neg = op in ("===", "==")
+        v = ctx.vars.get(other["s"]) if is_sym(other) else None
+        if v is not None and v.nothing_default:
+            return E(f".not. present({v.fname})", LOG, P_NOT) if neg else E(f"present({v.fname})", LOG)
+        oe = self.expr(ctx, other)
+        if (oe.ty.rank > 0 or oe.ty.poly or oe.ty.base == "character") and \
+                not (v is not None and v.role == "param"):
+            return E(f".not. allocated({oe.code})", LOG, P_NOT) if neg else E(f"allocated({oe.code})", LOG)
+        ctx.todo("comparison with nothing")
+        return E(".false." if neg else ".true.", LOG)
+
     def binop(self, ctx, op, an, bn, dotted=False):
+        r = self.nothing_test(ctx, op, an, bn)
+        if r is not None:
+            return r
         a, b = self.expr(ctx, an), self.expr(ctx, bn)
         if op in ("+", "-"):
             t = promote(a.ty, b.ty)
@@ -3085,14 +3252,6 @@ class Translator:
                     a = as_real(a)
                 if re.fullmatch(r"-?\d+", b.code):
                     b = as_real(b)
-            if is_sym(an, "nothing") or is_sym(bn, "nothing"):
-                other = bn if is_sym(an, "nothing") else an
-                v = ctx.vars.get(other["s"]) if is_sym(other) else None
-                if v is not None and v.nothing_default and op in ("===", "==", "!==", "!=", "≠"):
-                    if op in ("===", "=="):
-                        return E(f".not. present({v.fname})", LOG, P_NOT)
-                    return E(f"present({v.fname})", LOG)
-                ctx.todo("comparison with nothing")
             return E(f"{paren(a, P_CMP + 0.5)} {fop} {paren(b, P_CMP + 0.5)}", LOG.r(rank), P_CMP)
         if op in ("&", "|", "⊻", "xor"):
             if a.ty.base == "logical":
@@ -3574,6 +3733,11 @@ class Translator:
         v = ctx.vars.get(pos[0]["s"]) if pos and is_sym(pos[0]) else None
         if v is not None and v.nothing_default:
             return E(f".not. present({v.fname})", LOG, P_NOT)
+        if pos:
+            e = self.expr(ctx, pos[0])
+            if (e.ty.rank > 0 or e.ty.poly or e.ty.base == "character") and \
+                    not (v is not None and v.role == "param"):
+                return E(f".not. allocated({e.code})", LOG, P_NOT)
         ctx.todo("isnothing: Fortran has no nothing; use allocated() or present()")
         return E(".false.", LOG)
 
@@ -3818,10 +3982,17 @@ end subroutine {bx}_push""".split("\n")
                 out.append(f"   ! TODO(j2f): field {fj} has type {jstr(tn) if tn else 'Any'}")
                 self.n_todo += 1
                 t = REAL
-            out.append("   " + decl_line(t, fn, alloc=t.rank > 0, component=True))
-        if getattr(st, "inner_ctors", False):
-            out.append("   ! TODO(j2f): inner constructor(s) not translated")
-            self.n_todo += 1
+            line = "   " + decl_line(t, fn, alloc=t.rank > 0, component=True)
+            dflt = getattr(st, "defaults", {}).get(fj)
+            if dflt is not None and t.rank == 0 and not t.poly and t.base != "character":
+                dctx = Ctx(self, None, True)
+                e = convert_to(self.expr(dctx, dflt), t)
+                if re.fullmatch(r"[-+]?[\d.]+(e[-+]?\d+)?(_dp)?|\.true\.|\.false\.|\w+", e.code) \
+                        and not dctx.todos:
+                    line += f" = {e.code}"
+                else:
+                    out.append(f"   ! j2f: default {jstr(dflt)} of field {fj} is not a constant")
+            out.append(line)
         out.extend(self.binding_lines(st))
         out.append(f"end type {st.fname}")
         return out
@@ -3855,6 +4026,14 @@ def needs_short_circuit(n):
                 or field_access(x) for x in walk(b))
     tests_nothing = any(is_sym(x, "nothing") or call_name(x) == "isnothing" for x in walk(a))
     return risky or tests_nothing
+
+
+def is_new_call(n):
+    """new(...) or new{T}(...) inside an inner constructor."""
+    if not is_expr(n, "call"):
+        return False
+    f = A(n)[0]
+    return is_sym(f, "new") or (is_expr(f, "curly") and is_sym(A(f)[0], "new"))
 
 
 def type_base_name(n):
