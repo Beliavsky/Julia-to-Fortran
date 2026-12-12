@@ -18,6 +18,7 @@ module; top-level statements go into a main program that uses the module.
 """
 
 import argparse
+import fnmatch
 import json
 import os
 import re
@@ -688,6 +689,9 @@ class Translator:
         self.n_todo = 0
         self.top_todos = []
         self.debug = False
+        self.only = []           # glob patterns of included files to keep
+        self.exclude = []        # glob patterns of included files to skip
+        self.includes_only = False
 
     # ---- input
     def load(self, path):
@@ -697,6 +701,25 @@ class Translator:
         self.sources[key] = path.read_text(encoding="utf-8").split("\n")
         self.comments.add(key, d["comments"])
         return key, d["ast"]
+
+    def wanted(self, path):
+        """Apply --only / --exclude glob patterns to an included file.
+        Patterns match the path relative to the main file's folder (with /
+        separators) or the file name alone."""
+        try:
+            rel = Path(path).resolve().relative_to(Path(self.main_file).resolve().parent).as_posix()
+        except ValueError:
+            rel = Path(path).as_posix()
+        name = Path(path).name
+
+        def hit(pat):
+            return (fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(name, pat)
+                    or fnmatch.fnmatch(rel, pat.rstrip("/") + "/*"))
+        if any(hit(p) for p in self.exclude):
+            return False
+        if self.only and not any(hit(p) for p in self.only):
+            return "includes"   # follow its include()s but drop its definitions
+        return True
 
     def source_line(self, file, line):
         lines = self.sources.get(file)
@@ -714,6 +737,9 @@ class Translator:
 
     def collect_item(self, file, s, line):
         h = hd(s)
+        if self.includes_only and h not in ("toplevel", "block", "module") \
+                and not (h == "call" and call_name(s) == "include"):
+            return
         if h in ("toplevel", "block"):
             self.collect(file, s, line)
         elif h == "module":
@@ -760,9 +786,17 @@ class Translator:
             arg = A(s)[1]
             if is_str(arg):
                 sub = Path(file).parent / arg
+                w = self.wanted(sub)
+                if not w:
+                    self.items.append(("comment", f"skipped include(\"{arg}\")", file, line))
+                    return
                 key, ast = self.load(sub)
-                self.items.append(("comment", f"included from {arg}", key, 0))
+                saved = self.includes_only
+                self.includes_only = (w == "includes")
+                if not self.includes_only:
+                    self.items.append(("comment", f"included from {arg}", key, 0))
                 self.collect(key, ast)
+                self.includes_only = saved
             else:
                 self.items.append(("todo", "include with computed path", file, line))
         else:
@@ -3628,10 +3662,17 @@ def main(argv=None):
     ap.add_argument("--julia", help="path to the julia executable")
     ap.add_argument("--stdout", action="store_true", help="write the Fortran code to stdout")
     ap.add_argument("--debug", action="store_true", help="stop at the first internal error")
+    ap.add_argument("--only", action="append", default=[], metavar="GLOB",
+                    help="translate only included files matching GLOB (relative to the "
+                         "main file's folder, or a file name); may be repeated")
+    ap.add_argument("--exclude", action="append", default=[], metavar="GLOB",
+                    help="skip included files matching GLOB; may be repeated")
     args = ap.parse_args(argv)
     julia = find_julia(args.julia)
     tr = Translator(julia, Path(args.source))
     tr.debug = args.debug
+    tr.only = args.only
+    tr.exclude = args.exclude
     code = tr.translate()
     if args.stdout:
         sys.stdout.write(code)
