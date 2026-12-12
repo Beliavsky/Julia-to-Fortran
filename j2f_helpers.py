@@ -1,0 +1,533 @@
+"""j2f_helpers.py -- Fortran helper procedures emitted by julia_to_fortran.py
+when the translated code needs them.
+
+Each entry of HELPERS is the source of one module procedure; DEPS lists the
+other helpers (or the sparse_csc type, "sparse") an entry uses. The dense
+linear algebra helpers are small self-contained routines so that the output
+compiles without LAPACK; for production use replace them with LAPACK calls
+(dgesv, dgetrf/dgetri, dpotrf), as noted in each one.
+"""
+
+HELPERS = {}
+DEPS = {}
+
+
+def helper(name, code, deps=()):
+    HELPERS[name] = code.strip("\n")
+    DEPS[name] = list(deps)
+
+
+helper("j2f_sign", """
+elemental function j2f_sign(x) result(s)
+   ! Julia sign(): -1, 0 or 1 with the type of x
+   real(dp), intent(in) :: x
+   real(dp) :: s
+   if (x > 0.0_dp) then
+      s = 1.0_dp
+   else if (x < 0.0_dp) then
+      s = -1.0_dp
+   else
+      s = 0.0_dp
+   end if
+end function j2f_sign
+""")
+
+helper("j2f_isign", """
+elemental function j2f_isign(x) result(s)
+   ! Julia sign() for integers
+   integer, intent(in) :: x
+   integer :: s
+   s = merge(1, merge(-1, 0, x < 0), x > 0)
+end function j2f_isign
+""")
+
+helper("j2f_cumsum", """
+pure function j2f_cumsum(x) result(y)
+   ! Julia cumsum() for a real vector
+   real(dp), intent(in) :: x(:)
+   real(dp) :: y(size(x))
+   integer :: i
+   if (size(x) == 0) return
+   y(1) = x(1)
+   do i = 2, size(x)
+      y(i) = y(i-1) + x(i)
+   end do
+end function j2f_cumsum
+""")
+
+helper("j2f_cumprod", """
+pure function j2f_cumprod(x) result(y)
+   ! Julia cumprod() for a real vector
+   real(dp), intent(in) :: x(:)
+   real(dp) :: y(size(x))
+   integer :: i
+   if (size(x) == 0) return
+   y(1) = x(1)
+   do i = 2, size(x)
+      y(i) = y(i-1) * x(i)
+   end do
+end function j2f_cumprod
+""")
+
+helper("j2f_range", """
+pure function j2f_range(first, last, step) result(r)
+   ! Julia first:step:last as an integer vector
+   integer, intent(in) :: first, last
+   integer, intent(in), optional :: step
+   integer, allocatable :: r(:)
+   integer :: i, s
+   s = 1
+   if (present(step)) s = step
+   r = [(i, i = first, last, s)]
+end function j2f_range
+""")
+
+helper("j2f_fld", """
+elemental function j2f_fld(a, b) result(q)
+   ! Julia fld(): integer division rounding toward -infinity
+   integer, intent(in) :: a, b
+   integer :: q
+   q = (a - modulo(a, b)) / b
+end function j2f_fld
+""")
+
+helper("j2f_cld", """
+elemental function j2f_cld(a, b) result(q)
+   ! Julia cld(): integer division rounding toward +infinity
+   integer, intent(in) :: a, b
+   integer :: q
+   q = -((-a - modulo(-a, b)) / b)
+end function j2f_cld
+""")
+
+# ---- sorting
+
+helper("j2f_sortperm_r", """
+function j2f_sortperm_r(x, rev) result(p)
+   ! Julia sortperm() for a real vector: a stable merge sort of the indices
+   real(dp), intent(in) :: x(:)
+   logical, intent(in), optional :: rev
+   integer :: p(size(x))
+   integer :: tmp(size(x))
+   integer :: i, n, width, lo, mid, hi, a, b, k
+   logical :: desc
+   desc = .false.
+   if (present(rev)) desc = rev
+   n = size(x)
+   p = [(i, i = 1, n)]
+   width = 1
+   do while (width < n)
+      lo = 1
+      do while (lo <= n)
+         mid = min(lo + width - 1, n)
+         hi = min(lo + 2*width - 1, n)
+         a = lo
+         b = mid + 1
+         do k = lo, hi
+            if (a <= mid .and. b <= hi) then
+               if (merge(x(p(b)) > x(p(a)), x(p(b)) < x(p(a)), desc)) then
+                  tmp(k) = p(b)
+                  b = b + 1
+               else
+                  tmp(k) = p(a)
+                  a = a + 1
+               end if
+            else if (a <= mid) then
+               tmp(k) = p(a)
+               a = a + 1
+            else
+               tmp(k) = p(b)
+               b = b + 1
+            end if
+         end do
+         lo = lo + 2*width
+      end do
+      p = tmp
+      width = 2*width
+   end do
+end function j2f_sortperm_r
+""")
+
+helper("j2f_sortperm_i", """
+function j2f_sortperm_i(x, rev) result(p)
+   ! Julia sortperm() for an integer vector (stable)
+   integer, intent(in) :: x(:)
+   logical, intent(in), optional :: rev
+   integer :: p(size(x))
+   p = j2f_sortperm_r(real(x, dp), rev)
+end function j2f_sortperm_i
+""", deps=["j2f_sortperm_r"])
+
+helper("j2f_sort_r", """
+function j2f_sort_r(x, rev) result(y)
+   ! Julia sort() for a real vector
+   real(dp), intent(in) :: x(:)
+   logical, intent(in), optional :: rev
+   real(dp) :: y(size(x))
+   y = x(j2f_sortperm_r(x, rev))
+end function j2f_sort_r
+""", deps=["j2f_sortperm_r"])
+
+helper("j2f_sort_i", """
+function j2f_sort_i(x, rev) result(y)
+   ! Julia sort() for an integer vector
+   integer, intent(in) :: x(:)
+   logical, intent(in), optional :: rev
+   integer :: y(size(x))
+   y = x(j2f_sortperm_i(x, rev))
+end function j2f_sort_i
+""", deps=["j2f_sortperm_i"])
+
+# ---- dense linear algebra
+
+helper("j2f_solve", """
+function j2f_solve(a, b) result(x)
+   ! Julia A \\ b for a square matrix: Gaussian elimination with partial
+   ! pivoting. For production use call LAPACK dgesv instead.
+   real(dp), intent(in) :: a(:,:), b(:)
+   real(dp) :: x(size(b))
+   real(dp) :: m(size(a,1), size(a,2)), t
+   integer :: i, k, p, n
+   n = size(a, 1)
+   m = a
+   x = b
+   do k = 1, n - 1
+      p = maxloc(abs(m(k:n, k)), 1) + k - 1
+      if (p /= k) then
+         m([k, p], :) = m([p, k], :)
+         x([k, p]) = x([p, k])
+      end if
+      if (m(k, k) == 0.0_dp) error stop "j2f_solve: singular matrix"
+      do i = k + 1, n
+         t = m(i, k) / m(k, k)
+         m(i, k:n) = m(i, k:n) - t * m(k, k:n)
+         x(i) = x(i) - t * x(k)
+      end do
+   end do
+   do i = n, 1, -1
+      x(i) = (x(i) - dot_product(m(i, i+1:n), x(i+1:n))) / m(i, i)
+   end do
+end function j2f_solve
+""")
+
+helper("j2f_inv", """
+function j2f_inv(a) result(ai)
+   ! Julia inv(A): Gauss-Jordan elimination with partial pivoting.
+   ! For production use call LAPACK dgetrf and dgetri instead.
+   real(dp), intent(in) :: a(:,:)
+   real(dp) :: ai(size(a,1), size(a,1))
+   real(dp) :: m(size(a,1), 2*size(a,1))
+   integer :: i, k, p, n
+   n = size(a, 1)
+   m = 0.0_dp
+   m(:, 1:n) = a
+   do i = 1, n
+      m(i, n + i) = 1.0_dp
+   end do
+   do k = 1, n
+      p = maxloc(abs(m(k:n, k)), 1) + k - 1
+      if (p /= k) m([k, p], :) = m([p, k], :)
+      if (m(k, k) == 0.0_dp) error stop "j2f_inv: singular matrix"
+      m(k, :) = m(k, :) / m(k, k)
+      do i = 1, n
+         if (i /= k) m(i, :) = m(i, :) - m(i, k) * m(k, :)
+      end do
+   end do
+   ai = m(:, n+1:2*n)
+end function j2f_inv
+""")
+
+helper("j2f_det", """
+function j2f_det(a) result(d)
+   ! Julia det(A) by LU factorization with partial pivoting
+   real(dp), intent(in) :: a(:,:)
+   real(dp) :: d
+   real(dp) :: m(size(a,1), size(a,2))
+   integer :: i, k, p, n
+   n = size(a, 1)
+   m = a
+   d = 1.0_dp
+   do k = 1, n
+      p = maxloc(abs(m(k:n, k)), 1) + k - 1
+      if (p /= k) then
+         m([k, p], :) = m([p, k], :)
+         d = -d
+      end if
+      d = d * m(k, k)
+      if (m(k, k) == 0.0_dp) return
+      do i = k + 1, n
+         m(i, k:n) = m(i, k:n) - m(i, k) / m(k, k) * m(k, k:n)
+      end do
+   end do
+end function j2f_det
+""")
+
+helper("j2f_cholesky", """
+function j2f_cholesky(a) result(l)
+   ! Julia cholesky(A).L: lower triangular L with A = L*L'.
+   ! For production use call LAPACK dpotrf instead.
+   real(dp), intent(in) :: a(:,:)
+   real(dp) :: l(size(a,1), size(a,1))
+   integer :: i, j, n
+   n = size(a, 1)
+   l = 0.0_dp
+   do j = 1, n
+      l(j, j) = a(j, j) - dot_product(l(j, 1:j-1), l(j, 1:j-1))
+      if (l(j, j) <= 0.0_dp) error stop "j2f_cholesky: matrix is not positive definite"
+      l(j, j) = sqrt(l(j, j))
+      do i = j + 1, n
+         l(i, j) = (a(i, j) - dot_product(l(i, 1:j-1), l(j, 1:j-1))) / l(j, j)
+      end do
+   end do
+end function j2f_cholesky
+""")
+
+helper("j2f_eye", """
+pure function j2f_eye(n) result(e)
+   ! Julia Matrix(1.0I, n, n): the n by n identity matrix
+   integer, intent(in) :: n
+   real(dp) :: e(n, n)
+   integer :: i
+   e = 0.0_dp
+   do i = 1, n
+      e(i, i) = 1.0_dp
+   end do
+end function j2f_eye
+""")
+
+helper("j2f_diag", """
+pure function j2f_diag(a) result(d)
+   ! Julia diag(A): the main diagonal of a matrix
+   real(dp), intent(in) :: a(:,:)
+   real(dp) :: d(min(size(a,1), size(a,2)))
+   integer :: i
+   do i = 1, size(d)
+      d(i) = a(i, i)
+   end do
+end function j2f_diag
+""")
+
+helper("j2f_diagm", """
+pure function j2f_diagm(v) result(a)
+   ! Julia Diagonal(v) or diagm(v) as a dense matrix
+   real(dp), intent(in) :: v(:)
+   real(dp) :: a(size(v), size(v))
+   integer :: i
+   a = 0.0_dp
+   do i = 1, size(v)
+      a(i, i) = v(i)
+   end do
+end function j2f_diagm
+""")
+
+helper("j2f_kron", """
+pure function j2f_kron(a, b) result(c)
+   ! Julia kron(A, B) for matrices
+   real(dp), intent(in) :: a(:,:), b(:,:)
+   real(dp) :: c(size(a,1)*size(b,1), size(a,2)*size(b,2))
+   integer :: i, j, mb, nb
+   mb = size(b, 1)
+   nb = size(b, 2)
+   do j = 1, size(a, 2)
+      do i = 1, size(a, 1)
+         c((i-1)*mb+1:i*mb, (j-1)*nb+1:j*nb) = a(i, j) * b
+      end do
+   end do
+end function j2f_kron
+""")
+
+# ---- sparse matrices (type sparse_csc)
+
+helper("j2f_spmv", """
+function j2f_spmv(a, x) result(y)
+   ! Julia A*x for a sparse matrix
+   type(sparse_csc), intent(in) :: a
+   real(dp), intent(in) :: x(:)
+   real(dp) :: y(a%m)
+   integer :: j, p
+   y = 0.0_dp
+   do j = 1, a%n
+      do p = a%colptr(j), a%colptr(j+1) - 1
+         y(a%rowval(p)) = y(a%rowval(p)) + a%nzval(p) * x(j)
+      end do
+   end do
+end function j2f_spmv
+""", deps=["sparse"])
+
+helper("j2f_spmv_t", """
+function j2f_spmv_t(a, x) result(y)
+   ! Julia A'*x for a sparse matrix
+   type(sparse_csc), intent(in) :: a
+   real(dp), intent(in) :: x(:)
+   real(dp) :: y(a%n)
+   integer :: j, p
+   do j = 1, a%n
+      y(j) = 0.0_dp
+      do p = a%colptr(j), a%colptr(j+1) - 1
+         y(j) = y(j) + a%nzval(p) * x(a%rowval(p))
+      end do
+   end do
+end function j2f_spmv_t
+""", deps=["sparse"])
+
+helper("j2f_sparse_get", """
+function j2f_sparse_get(a, i, j) result(v)
+   ! Julia A[i, j] for a sparse matrix (zero if not stored)
+   type(sparse_csc), intent(in) :: a
+   integer, intent(in) :: i, j
+   real(dp) :: v
+   integer :: p
+   v = 0.0_dp
+   do p = a%colptr(j), a%colptr(j+1) - 1
+      if (a%rowval(p) == i) then
+         v = a%nzval(p)
+         return
+      end if
+   end do
+end function j2f_sparse_get
+""", deps=["sparse"])
+
+helper("j2f_sparse", """
+function j2f_sparse(ii, jj, vv, m, n) result(a)
+   ! Julia sparse(I, J, V, m, n): build CSC storage from triplets, with the
+   ! rows of each column sorted and duplicate entries summed
+   integer, intent(in) :: ii(:), jj(:)
+   real(dp), intent(in) :: vv(:)
+   integer, intent(in) :: m, n
+   type(sparse_csc) :: a
+   integer :: cnt(n + 1), next(n), k, p, q, j, r
+   real(dp) :: tv
+   integer :: ti
+   integer, allocatable :: rows(:)
+   real(dp), allocatable :: vals(:)
+   cnt = 0
+   do k = 1, size(ii)
+      cnt(jj(k) + 1) = cnt(jj(k) + 1) + 1
+   end do
+   cnt(1) = 1
+   do j = 1, n
+      cnt(j + 1) = cnt(j + 1) + cnt(j)
+   end do
+   allocate(rows(size(ii)), vals(size(ii)))
+   next = cnt(1:n)
+   do k = 1, size(ii)
+      j = jj(k)
+      rows(next(j)) = ii(k)
+      vals(next(j)) = vv(k)
+      next(j) = next(j) + 1
+   end do
+   ! sort each column by row (insertion sort) and sum duplicates
+   a%m = m
+   a%n = n
+   allocate(a%colptr(n + 1), a%rowval(size(ii)), a%nzval(size(ii)))
+   q = 0
+   a%colptr(1) = 1
+   do j = 1, n
+      do p = cnt(j) + 1, cnt(j + 1) - 1
+         ti = rows(p)
+         tv = vals(p)
+         r = p - 1
+         do while (r >= cnt(j))
+            if (rows(r) <= ti) exit
+            rows(r + 1) = rows(r)
+            vals(r + 1) = vals(r)
+            r = r - 1
+         end do
+         rows(r + 1) = ti
+         vals(r + 1) = tv
+      end do
+      do p = cnt(j), cnt(j + 1) - 1
+         if (q >= a%colptr(j)) then
+            if (a%rowval(q) == rows(p)) then
+               a%nzval(q) = a%nzval(q) + vals(p)
+               cycle
+            end if
+         end if
+         q = q + 1
+         a%rowval(q) = rows(p)
+         a%nzval(q) = vals(p)
+      end do
+      a%colptr(j + 1) = q + 1
+   end do
+   a%rowval = a%rowval(1:q)
+   a%nzval = a%nzval(1:q)
+end function j2f_sparse
+""", deps=["sparse"])
+
+helper("j2f_spzeros", """
+function j2f_spzeros(m, n) result(a)
+   ! Julia spzeros(m, n)
+   integer, intent(in) :: m, n
+   type(sparse_csc) :: a
+   a%m = m
+   a%n = n
+   allocate(a%colptr(n + 1), a%rowval(0), a%nzval(0))
+   a%colptr = 1
+end function j2f_spzeros
+""", deps=["sparse"])
+
+helper("j2f_sparse_band", """
+function j2f_sparse_band(a, upper, k) result(b)
+   ! Julia triu(A, k) (upper = .true.) or tril(A, k) for a sparse matrix
+   type(sparse_csc), intent(in) :: a
+   logical, intent(in) :: upper
+   integer, intent(in) :: k
+   type(sparse_csc) :: b
+   integer :: j, p, q
+   logical :: keep
+   b%m = a%m
+   b%n = a%n
+   allocate(b%colptr(a%n + 1), b%rowval(size(a%rowval)), b%nzval(size(a%nzval)))
+   q = 0
+   b%colptr(1) = 1
+   do j = 1, a%n
+      do p = a%colptr(j), a%colptr(j+1) - 1
+         if (upper) then
+            keep = j - a%rowval(p) >= k
+         else
+            keep = j - a%rowval(p) <= k
+         end if
+         if (keep) then
+            q = q + 1
+            b%rowval(q) = a%rowval(p)
+            b%nzval(q) = a%nzval(p)
+         end if
+      end do
+      b%colptr(j + 1) = q + 1
+   end do
+   b%rowval = b%rowval(1:q)
+   b%nzval = b%nzval(1:q)
+end function j2f_sparse_band
+""", deps=["sparse"])
+
+helper("j2f_sparse_dense", """
+function j2f_sparse_dense(a) result(d)
+   ! Julia Matrix(A) for a sparse matrix
+   type(sparse_csc), intent(in) :: a
+   real(dp) :: d(a%m, a%n)
+   integer :: j, p
+   d = 0.0_dp
+   do j = 1, a%n
+      do p = a%colptr(j), a%colptr(j+1) - 1
+         d(a%rowval(p), j) = a%nzval(p)
+      end do
+   end do
+end function j2f_sparse_dense
+""", deps=["sparse"])
+
+
+def closure(names):
+    """The helpers in names plus every helper they use."""
+    out = set()
+    todo = list(names)
+    while todo:
+        h = todo.pop()
+        if h in out:
+            continue
+        out.add(h)
+        todo.extend(d for d in DEPS.get(h, []) if d != "sparse")
+    return out
+
+
+def needs_sparse(names):
+    return any("sparse" in DEPS.get(h, []) for h in names)

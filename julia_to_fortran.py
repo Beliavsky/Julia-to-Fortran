@@ -27,6 +27,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import j2f_helpers  # noqa: E402
+
 HERE = Path(__file__).resolve().parent
 DEFAULT_JULIA = r"c:\programs\Julia-1.13.5\bin\julia.exe"
 
@@ -699,65 +702,7 @@ GROWING_BUILTINS = {"push!", "append!", "resize!", "empty!", "insert!",
 STATEMENT_CALLS = {"println", "print", "error", "throw", "show", "display",
                    "printstyled", "flush", "rethrow"}
 
-HELPERS = {
-    "j2f_sign": """\
-elemental function j2f_sign(x) result(s)
-   ! Julia sign(): -1, 0 or 1 with the type of x
-   real(dp), intent(in) :: x
-   real(dp) :: s
-   if (x > 0.0_dp) then
-      s = 1.0_dp
-   else if (x < 0.0_dp) then
-      s = -1.0_dp
-   else
-      s = 0.0_dp
-   end if
-end function j2f_sign""",
-    "j2f_isign": """\
-elemental function j2f_isign(x) result(s)
-   ! Julia sign() for integers
-   integer, intent(in) :: x
-   integer :: s
-   s = merge(1, merge(-1, 0, x < 0), x > 0)
-end function j2f_isign""",
-    "j2f_cumsum": """\
-pure function j2f_cumsum(x) result(y)
-   ! Julia cumsum() for a real vector
-   real(dp), intent(in) :: x(:)
-   real(dp) :: y(size(x))
-   integer :: i
-   if (size(x) == 0) return
-   y(1) = x(1)
-   do i = 2, size(x)
-      y(i) = y(i-1) + x(i)
-   end do
-end function j2f_cumsum""",
-    "j2f_range": """\
-pure function j2f_range(first, last, step) result(r)
-   ! Julia first:step:last as an integer vector
-   integer, intent(in) :: first, last
-   integer, intent(in), optional :: step
-   integer, allocatable :: r(:)
-   integer :: i, s
-   s = 1
-   if (present(step)) s = step
-   r = [(i, i = first, last, s)]
-end function j2f_range""",
-    "j2f_fld": """\
-elemental function j2f_fld(a, b) result(q)
-   ! Julia fld(): integer division rounding toward -infinity
-   integer, intent(in) :: a, b
-   integer :: q
-   q = (a - modulo(a, b)) / b
-end function j2f_fld""",
-    "j2f_cld": """\
-elemental function j2f_cld(a, b) result(q)
-   ! Julia cld(): integer division rounding toward +infinity
-   integer, intent(in) :: a, b
-   integer :: q
-   q = -((-a - modulo(-a, b)) / b)
-end function j2f_cld""",
-}
+# Fortran helper procedures (emitted when used) are in j2f_helpers.py
 
 SPARSE_TYPE = """\
 type :: sparse_csc
@@ -1739,7 +1684,10 @@ class Translator:
         stmts = stmts_of(node)
         real = [s for s in stmts if not is_line(s)]
         last = real[-1] if real else None
-        for s in stmts:
+        self.stmt_list(ctx, stmts, last if top else None)
+
+    def stmt_list(self, ctx, stmts, last):
+        for k, s in enumerate(stmts):
             if is_line(s):
                 ctx.line = s["ln"]
                 if ctx.final:
@@ -1748,7 +1696,60 @@ class Translator:
                             ctx.emit(cl)
                     ctx.lo_line = ctx.line + 1
                 continue
-            self.stmt(ctx, s, is_last=(top and s is last))
+            alias = self.alias_assignment(ctx, s)
+            if alias is not None:
+                # y = view(x, ...) / y = x: in Julia y shares x's memory, so make
+                # y an associate name for the rest of this block
+                name, sel = alias
+                v = ctx.var(name, sel.ty.mono() if not sel.ty.poly else sel.ty, role="assoc")
+                v.role = "assoc"
+                v.ty = sel.ty
+                ctx.emit(f"associate ({v.fname} => {sel.code})")
+                ctx.ind += 1
+                self.stmt_list(ctx, stmts[k + 1:], last)
+                ctx.ind -= 1
+                ctx.flush_todos()
+                ctx.emit("end associate")
+                return
+            self.stmt(ctx, s, is_last=(s is last))
+
+    def alias_assignment(self, ctx, s):
+        """(name, selector) if statement s makes a local name share memory
+        with an array (or struct) and that name is never assigned again."""
+        while is_expr(s, "macrocall") and (qname(A(s)[0]) or "") in ("@views", "@inbounds"):
+            views = qname(A(s)[0]) == "@views"
+            rest = [a for a in A(s)[1:] if not is_line(a)]
+            if not rest:
+                return None
+            s = rest[-1]
+            if views and is_expr(s, "=") and is_expr(A(s)[1], "ref"):
+                s = {"h": "=", "a": [A(s)[0], {"h": "macrocall", "a": [{"s": "@view"}, A(s)[1]]}]}
+        if not is_expr(s, "=") or not is_sym(A(s)[0]) or ctx.proc is None:
+            return None
+        name, rhs = A(s)[0]["s"], A(s)[1]
+        v = ctx.vars.get(name)
+        if v is not None and v.role in ("param", "result", "out"):
+            return None
+        body = ctx.proc.body if ctx.proc.body is not None else None
+        if body is None or assignment_count(body, name) != 1:
+            return None
+        if call_name(rhs) == "view" and len(A(rhs)) >= 3:
+            sel_node = {"h": "ref", "a": A(rhs)[1:]}
+        elif is_expr(rhs, "macrocall") and (qname(A(rhs)[0]) or "") == "@view":
+            rest = [a for a in A(rhs)[1:] if not is_line(a)]
+            sel_node = rest[-1] if rest and is_expr(rest[-1], "ref") else None
+        elif is_sym(rhs) or field_access(rhs):
+            sel_node = rhs
+        else:
+            sel_node = None
+        if sel_node is None:
+            return None
+        if is_sym(sel_node) and sel_node["s"] not in ctx.vars:
+            return None
+        sel = self.expr(ctx, sel_node)
+        if not (sel.ty.rank > 0 or sel.ty.base == "derived") or not is_simple_designator(sel.code):
+            return None
+        return name, sel
 
     def stmt(self, ctx, s, is_last=False):
         """Translate one statement; an internal error becomes a TODO mark."""
@@ -2228,6 +2229,26 @@ class Translator:
             v = ctx.var(lhs["s"], Ty("derived", 0, st.fname))
             self.new_assign(ctx, v.fname, st, split_call_args(rhs)[0])
             return
+        if call_name(rhs) in ("pop!", "popfirst!") and len(A(rhs)) == 2:
+            a = self.expr(ctx, A(rhs)[1])
+            t = self.lhs(ctx, lhs, a.ty.elem())
+            if call_name(rhs) == "pop!":
+                ctx.emit(f"{t.code} = {a.code}(size({a.code}))")
+                ctx.emit(f"{a.code} = {a.code}(1:size({a.code}) - 1)")
+            else:
+                ctx.emit(f"{t.code} = {a.code}(1)")
+                ctx.emit(f"{a.code} = {a.code}(2:)")
+            return
+        if is_sym(lhs) and (is_expr(rhs, "vect") and not A(rhs) or
+                            (is_expr(rhs, "ref") and is_sym(A(rhs)[0], "Any") and len(A(rhs)) == 1)):
+            # x = []: the element type comes from what is pushed later
+            v = ctx.var(lhs["s"])
+            if not v.ty.known:
+                v.ty = Ty("unknown", 1)
+            if ctx.loop_depth > 0:
+                ctx.emit(f"if (allocated({v.fname})) deallocate({v.fname})")
+            ctx.emit(f"allocate({v.fname}(0))")
+            return
         if is_sym(rhs, "nothing") and is_expr(lhs, ".") and field_access(lhs):
             t = self.expr(ctx, lhs)
             if t.ty.rank > 0 or t.ty.poly or t.ty.base == "character":
@@ -2563,8 +2584,52 @@ class Translator:
             return
         if name == "push!" and len(pos) >= 2:
             a = self.expr(ctx, pos[0])
-            vals = [convert_to(self.expr(ctx, x), a.ty.elem()).code for x in pos[1:]]
+            ves = [self.expr(ctx, x) for x in pos[1:]]
+            if not a.ty.known and is_sym(pos[0]) and pos[0]["s"] in ctx.vars:
+                # x = [] then push!: the pushed values give the element type
+                v = ctx.vars[pos[0]["s"]]
+                et = UNK
+                for e in ves:
+                    et = unify(et, e.ty)
+                v.ty = et.r(1)
+                a = E(a.code, v.ty)
+            vals = [convert_to(e, a.ty.elem()).code for e in ves]
             ctx.emit(f"{a.code} = [{a.code}, {', '.join(vals)}]")
+            return
+        if name == "pop!" and len(pos) == 1:
+            a = self.expr(ctx, pos[0])
+            ctx.emit(f"{a.code} = {a.code}(1:size({a.code}) - 1)")
+            return
+        if name == "insert!" and len(pos) == 3:
+            a, i, x = (self.expr(ctx, p) for p in pos)
+            ic = paren(i, P_ADD + 0.5)
+            ctx.emit(f"{a.code} = [{a.code}(1:{ic} - 1), {convert_to(x, a.ty.elem()).code}, "
+                     f"{a.code}({i.code}:)]")
+            return
+        if name == "deleteat!" and len(pos) == 2:
+            a, i = self.expr(ctx, pos[0]), self.expr(ctx, pos[1])
+            if i.ty.rank != 0:
+                ctx.todo("deleteat! of several indices")
+            ic = paren(i, P_ADD + 0.5)
+            ctx.emit(f"{a.code} = [{a.code}(1:{ic} - 1), {a.code}({ic} + 1:)]")
+            return
+        if name == "empty!" and len(pos) == 1:
+            a = self.expr(ctx, pos[0])
+            ctx.emit(f"{a.code} = {a.code}(1:0)")
+            return
+        if name == "resize!" and len(pos) == 2:
+            a, n = self.expr(ctx, pos[0]), self.expr(ctx, pos[1])
+            z = "0.0_dp" if a.ty.base == "real" else (".false." if a.ty.base == "logical" else "0")
+            nc = paren(n, P_ADD + 0.5)
+            ctx.emit(f"{a.code} = [{a.code}(1:min({n.code}, size({a.code}))), "
+                     f"spread({z}, 1, max(0, {nc} - size({a.code})))]")
+            return
+        if name == "sizehint!":
+            return
+        if name == "sort!" and pos:
+            a = self.expr(ctx, pos[0])
+            p = self.f_sortperm(ctx, pos, kw)
+            ctx.emit(f"{a.code} = {a.code}({p.code})")
             return
         if name == "append!" and len(pos) == 2:
             a, b = self.expr(ctx, pos[0]), self.expr(ctx, pos[1])
@@ -2930,8 +2995,13 @@ class Translator:
         return E(v.fname, v.ty)
 
     def field(self, ctx, n):
-        base = self.expr(ctx, A(n)[0])
         f = A(n)[1]["q"]["s"]
+        if call_name(A(n)[0]) == "cholesky" and f in ("L", "U"):
+            a = self.expr(ctx, A(A(n)[0])[1])
+            self.helpers.add("j2f_cholesky")
+            code = f"j2f_cholesky({a.code})"
+            return E(code if f == "L" else f"transpose({code})", REAL.r(2))
+        base = self.expr(ctx, A(n)[0])
         if base.ty.base == "derived":
             if base.ty.dname == "sparse_csc":
                 tys = {"m": INT, "n": INT, "colptr": INT.r(1), "rowval": INT.r(1), "nzval": REAL.r(1)}
@@ -2953,11 +3023,24 @@ class Translator:
             return base   # x[] dereferences a Ref
         rank = base.ty.rank
         if base.ty.base == "derived" and base.ty.dname == "sparse_csc":
+            es = [self.expr(ctx, i) for i in idx]
+            if len(es) == 2 and all(e.ty.rank == 0 for e in es):
+                self.helpers.add("j2f_sparse_get")
+                return E(f"j2f_sparse_get({base.code}, {es[0].code}, {es[1].code})", REAL)
             ctx.todo("indexing a sparse matrix")
         if base.ty.known and rank == 0 and base.ty.base != "character":
             ctx.todo(f"indexing a scalar {jstr(a[0])}")
         if not is_simple_designator(base.code):
             ctx.todo(f"indexing an expression {jstr(a[0])}")
+        if rank == 2 and len(idx) == 1 and not is_sym(idx[0], ":") and call_name(idx[0]) != ":":
+            ctx.end_stack.append((base.code, 0, 1))
+            k = self.expr(ctx, idx[0])
+            ctx.end_stack.pop()
+            if k.ty.rank == 0 and k.ty.base in ("integer", "unknown"):
+                # A[k]: column-major linear index
+                kc = paren(k, P_ADD + 0.5)
+                return E(f"{base.code}(mod({kc} - 1, size({base.code}, 1)) + 1, "
+                         f"({kc} - 1) / size({base.code}, 1) + 1)", base.ty.elem())
         if rank > 1 and len(idx) == 1:
             ctx.todo(f"linear indexing into a rank-{rank} array")
         out = []
@@ -3057,6 +3140,21 @@ class Translator:
         if len(specs) == 1 and is_expr(specs[0], "filter"):
             filt = A(specs[0])[0]
             specs = A(specs[0])[1:]
+        if len(specs) == 2 and filt is None and all(is_expr(sp, "=") and is_sym(A(sp)[0]) for sp in specs):
+            # [f(i, j) for i in r1, j in r2]: a matrix; the first index varies fastest
+            parts, dims = [], []
+            for sp in specs:
+                rng = self.range_bounds(ctx, A(sp)[1])
+                if rng is None or rng[2] not in (None, "1"):
+                    break
+                v = ctx.var(A(sp)[0]["s"], INT, role="loop")
+                lo, hi, _ = rng
+                parts.append(f"{v.fname} = {lo}, {hi}")
+                dims.append(hi if lo == "1" else f"{hi} - {lo} + 1")
+            else:
+                e = self.expr(ctx, body)
+                return E(f"reshape([(({e.code}, {parts[0]}), {parts[1]})], [{dims[0]}, {dims[1]}])",
+                         e.ty.r(2))
         if len(specs) != 1:
             ctx.todo("comprehension with several iterators (a matrix in Julia)")
         sp = specs[0]
@@ -3440,6 +3538,12 @@ class Translator:
         a_adj = is_expr(an, "'")
         a = self.expr(ctx, A(an)[0] if a_adj else an)
         b = self.expr(ctx, bn)
+        if a.ty.dname == "sparse_csc" and b.ty.rank == 1:
+            h = "j2f_spmv_t" if a_adj else "j2f_spmv"
+            self.helpers.add(h)
+            return E(f"{h}({a.code}, {b.code})", REAL.r(1))
+        if a.ty.dname == "sparse_csc" or b.ty.dname == "sparse_csc":
+            ctx.todo("product with a sparse matrix other than sparse * vector")
         if a.ty.rank >= 1 and b.ty.rank >= 1:
             if a_adj and a.ty.rank == 1 and b.ty.rank == 1:
                 return E(f"dot_product({a.code}, {b.code})", promote(a.ty, b.ty).r(0))
@@ -3493,7 +3597,12 @@ class Translator:
             t = promote(a.ty, b.ty)
             return E(f"{paren(a, P_MUL)} / {paren(b, P_MUL + 0.5)}", t, P_MUL)
         if op == "\\":
-            ctx.todo("left division A \\ b: call a LAPACK solver")
+            if a.ty.rank == 2 and b.ty.rank == 1:
+                self.helpers.add("j2f_solve")
+                return E(f"j2f_solve({a.code}, {b.code})", REAL.r(1))
+            if a.ty.rank == 0:
+                return E(f"{paren(b, P_MUL)} / {paren(a, P_MUL + 0.5)}", promote(a.ty, b.ty), P_MUL)
+            ctx.todo("left division A \\ B: call a LAPACK solver")
             return E(f"j2f_todo_solve({a.code}, {b.code})", b.ty)
         if op == "^":
             t = promote(a.ty, b.ty)
@@ -3820,8 +3929,161 @@ class Translator:
     def f_inv(self, ctx, pos, kw):
         e = self.expr(ctx, pos[0])
         if e.ty.rank == 2:
-            ctx.todo("matrix inverse: call LAPACK")
+            self.helpers.add("j2f_inv")
+            return E(f"j2f_inv({e.code})", REAL.r(2))
         return E(f"1.0_dp / {paren(e, P_MUL + 0.5)}", promote(REAL, e.ty), P_MUL)
+
+    # ---- linear algebra and array functions with helpers
+    def helper_call(self, name, code, ty):
+        self.helpers.add(name)
+        return E(code, ty)
+
+    def f_det(self, ctx, pos, kw):
+        e = self.expr(ctx, pos[0])
+        return self.helper_call("j2f_det", f"j2f_det({e.code})", REAL)
+
+    def f_tr(self, ctx, pos, kw):
+        e = self.expr(ctx, pos[0])
+        return self.helper_call("j2f_diag", f"sum(j2f_diag({e.code}))", REAL)
+
+    def f_diag(self, ctx, pos, kw):
+        e = self.expr(ctx, pos[0])
+        if e.ty.rank == 1:
+            return self.helper_call("j2f_diagm", f"j2f_diagm({e.code})", REAL.r(2))
+        return self.helper_call("j2f_diag", f"j2f_diag({e.code})", REAL.r(1))
+
+    def f_Diagonal(self, ctx, pos, kw):
+        e = self.expr(ctx, pos[0])
+        if e.ty.rank == 2:
+            self.helpers.add("j2f_diag")
+            return self.helper_call("j2f_diagm", f"j2f_diagm(j2f_diag({e.code}))", REAL.r(2))
+        return self.helper_call("j2f_diagm", f"j2f_diagm({as_real(e).code})", REAL.r(2))
+
+    f_diagm = f_Diagonal
+
+    def f_kron(self, ctx, pos, kw):
+        a, b = self.expr(ctx, pos[0]), self.expr(ctx, pos[1])
+
+        def as_mat(e):
+            if e.ty.rank == 1:
+                return f"reshape({e.code}, [size({e.code}), 1])"
+            if e.ty.rank == 0:
+                return f"reshape([{e.code}], [1, 1])"
+            return e.code
+        return self.helper_call("j2f_kron", f"j2f_kron({as_mat(a)}, {as_mat(b)})", REAL.r(2))
+
+    def f_Matrix(self, ctx, pos, kw):
+        if pos and self.is_identity(pos[0]):
+            dims = [self.expr(ctx, d).code for d in pos[1:3]]
+            if len(dims) == 2:
+                return self.helper_call("j2f_eye", f"j2f_eye({dims[0]})", REAL.r(2))
+        if len(pos) == 1:
+            e = self.expr(ctx, pos[0])
+            if e.ty.dname == "sparse_csc":
+                return self.helper_call("j2f_sparse_dense", f"j2f_sparse_dense({e.code})", REAL.r(2))
+            return e
+        return None
+
+    def is_identity(self, n):
+        """I, 1.0I or 1I (LinearAlgebra.UniformScaling)."""
+        if is_sym(n, "I"):
+            return True
+        return call_name(n) == "*" and len(A(n)) == 3 and is_sym(A(n)[2], "I") and \
+            (is_int(A(n)[1]) or is_float(A(n)[1]))
+
+    def f_cholesky(self, ctx, pos, kw):
+        ctx.todo("cholesky(A) other than cholesky(A).L or .U")
+        return None
+
+    def f_cumprod(self, ctx, pos, kw):
+        e = self.expr(ctx, pos[0])
+        return self.helper_call("j2f_cumprod", f"j2f_cumprod({as_real(e).code})", REAL.r(1))
+
+    def f_sortperm(self, ctx, pos, kw):
+        e = self.expr(ctx, pos[0])
+        rev = dict(kw).get("rev")
+        r = f", rev={self.expr(ctx, rev).code}" if rev is not None else ""
+        h = "j2f_sortperm_i" if e.ty.base == "integer" else "j2f_sortperm_r"
+        return self.helper_call(h, f"{h}({e.code}{r})", INT.r(1))
+
+    def f_sort(self, ctx, pos, kw):
+        e = self.expr(ctx, pos[0])
+        rev = dict(kw).get("rev")
+        r = f", rev={self.expr(ctx, rev).code}" if rev is not None else ""
+        h = "j2f_sort_i" if e.ty.base == "integer" else "j2f_sort_r"
+        return self.helper_call(h, f"{h}({e.code}{r})", e.ty)
+
+    def f_findall(self, ctx, pos, kw):
+        if len(pos) != 1:
+            return None
+        m = self.expr(ctx, pos[0])
+        if m.ty.base != "logical":
+            return None
+        self.helpers.add("j2f_range")
+        return E(f"pack(j2f_range(1, size({m.code})), {m.code})", INT.r(1))
+
+    def f_findfirst(self, ctx, pos, kw):
+        if len(pos) != 1:
+            return None
+        m = self.expr(ctx, pos[0])
+        return E(f"findloc({m.code}, .true., 1)", INT)
+
+    def f_findlast(self, ctx, pos, kw):
+        if len(pos) != 1:
+            return None
+        m = self.expr(ctx, pos[0])
+        return E(f"findloc({m.code}, .true., 1, back=.true.)", INT)
+
+    def f_hcat(self, ctx, pos, kw):
+        es = [self.expr(ctx, a) for a in pos]
+        if all(e.ty.rank == 1 for e in es) and es:
+            t = UNK
+            for e in es:
+                t = unify(t, e.ty.elem())
+            return E(f"reshape([{', '.join(convert_to(e, t).code for e in es)}], "
+                     f"[size({es[0].code}), {len(es)}])", t.r(2))
+        ctx.todo("hcat of matrices")
+        return None
+
+    def f_sparse(self, ctx, pos, kw):
+        if len(pos) == 5:
+            ii, jj, vv, m, n = (self.expr(ctx, a) for a in pos)
+            self.uses_sparse = True
+            return self.helper_call("j2f_sparse", f"j2f_sparse({ii.code}, {jj.code}, "
+                                    f"{as_real(vv).code}, {m.code}, {n.code})",
+                                    Ty("derived", 0, "sparse_csc"))
+        if len(pos) == 3:
+            ii, jj, vv = (self.expr(ctx, a) for a in pos)
+            self.uses_sparse = True
+            return self.helper_call("j2f_sparse", f"j2f_sparse({ii.code}, {jj.code}, "
+                                    f"{as_real(vv).code}, maxval({ii.code}), maxval({jj.code}))",
+                                    Ty("derived", 0, "sparse_csc"))
+        ctx.todo("sparse() of a dense matrix")
+        return None
+
+    def f_spzeros(self, ctx, pos, kw):
+        dims = [self.expr(ctx, a) for a in pos if not self.is_type_node(a, {})]
+        if len(dims) == 2:
+            self.uses_sparse = True
+            return self.helper_call("j2f_spzeros", f"j2f_spzeros({dims[0].code}, {dims[1].code})",
+                                    Ty("derived", 0, "sparse_csc"))
+        return None
+
+    def band(self, ctx, pos, upper):
+        e = self.expr(ctx, pos[0])
+        k = self.expr(ctx, pos[1]).code if len(pos) > 1 else "0"
+        if e.ty.dname == "sparse_csc":
+            return self.helper_call("j2f_sparse_band",
+                                    f"j2f_sparse_band({e.code}, {'.true.' if upper else '.false.'}, {k})",
+                                    e.ty)
+        ctx.todo(f"{'triu' if upper else 'tril'} of a dense matrix")
+        return None
+
+    def f_triu(self, ctx, pos, kw):
+        return self.band(ctx, pos, True)
+
+    def f_tril(self, ctx, pos, kw):
+        return self.band(ctx, pos, False)
 
     def f_fma(self, ctx, pos, kw):
         a, b, c = (self.expr(ctx, x) for x in pos)
@@ -4119,6 +4381,9 @@ class Translator:
             if ab.push_used:
                 contains.append("")
                 contains.extend(self.push_helper(ab))
+        self.helpers = j2f_helpers.closure(self.helpers)
+        if j2f_helpers.needs_sparse(self.helpers):
+            self.uses_sparse = True
         has_module = bool(contains or decl_lines or self.helpers or self.uses_sparse or self.uses_pi
                           or self.uses_ieee)
         if main is not None and not has_module:
@@ -4160,7 +4425,7 @@ class Translator:
             mod.append(f"interface {g}")
             mod.extend("   " + x for x in wrap_line("module procedure " + ", ".join(specs)))
             mod.append(f"end interface {g}")
-        helpers = [HELPERS[h] for h in sorted(self.helpers)]
+        helpers = [j2f_helpers.HELPERS[h] for h in sorted(self.helpers)]
         if contains or helpers:
             mod.append("")
             mod.append("contains")
@@ -4468,7 +4733,41 @@ def field_access(n):
 
 
 def is_simple_designator(code):
-    return re.fullmatch(r"[A-Za-z]\w*(%\w+|\([^()]*\))*", code) is not None
+    """True for a variable designator: name, then any of %component and
+    (subscripts), where subscripts may contain nested parentheses."""
+    m = re.match(r"[A-Za-z]\w*", code)
+    if not m:
+        return False
+    k = m.end()
+    while k < len(code):
+        if code[k] == "%":
+            m = re.match(r"%[A-Za-z]\w*", code[k:])
+            if not m:
+                return False
+            k += m.end()
+        elif code[k] == "(":
+            depth = 0
+            in_str = None
+            while k < len(code):
+                c = code[k]
+                if in_str:
+                    if c == in_str:
+                        in_str = None
+                elif c in "\"'":
+                    in_str = c
+                elif c == "(":
+                    depth += 1
+                elif c == ")":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                k += 1
+            if depth != 0:
+                return False
+            k += 1
+        else:
+            return False
+    return True
 
 
 def has_call(n):
@@ -4671,10 +4970,50 @@ def mutation_info(body, tr):
     return mutated, rebound, grown
 
 
+def assignment_count(body, name):
+    """Number of statements that assign to (rebind) variable name."""
+    n = 0
+    for x in walk(body):
+        if is_expr(x, "=", "+=", "-=", "*=", "/=", "^=", "÷=", "local", "global"):
+            targets = A(A(x)[0]) if is_expr(A(x)[0], "tuple") else [A(x)[0]]
+            if hd(x) in ("local", "global"):
+                targets = A(x)
+            for t in targets:
+                if is_expr(t, "::"):
+                    t = A(t)[0]
+                if is_sym(t, name):
+                    n += 1
+        elif is_expr(x, "for"):
+            spec = A(x)[0]
+            specs = real_stmts(spec) if is_expr(spec, "block") else [spec]
+            for sp in specs:
+                if is_expr(sp, "=", "in") and any(is_sym(t, name) for t in walk(A(sp)[0])):
+                    n += 1
+    return n
+
+
 def loop_aliases(body):
-    """(loop variable, array variable) pairs of element loops."""
+    """(alias, array variable) pairs: element loop variables, and variables
+    assigned a view of an array or the array itself (which share its memory)."""
     out = []
     for x in walk(body):
+        if is_expr(x, "=") and is_sym(A(x)[0]):
+            rhs = A(x)[1]
+            if call_name(rhs) == "view" and len(A(rhs)) >= 2:
+                rhs = A(rhs)[1]
+            elif is_expr(rhs, "macrocall") and (qname(A(rhs)[0]) or "") == "@view":
+                rest = [a for a in A(rhs)[1:] if not is_line(a)]
+                rhs = rest[-1] if rest else rhs
+            b, _ = lhs_base(rhs) if (is_sym(rhs) or is_expr(rhs, "ref", ".")) else (None, False)
+            if b:
+                out.append((A(x)[0]["s"], b))
+            continue
+        if is_expr(x, "macrocall") and (qname(A(x)[0]) or "") == "@views":
+            rest = [a for a in A(x)[1:] if not is_line(a)]
+            if rest and is_expr(rest[-1], "=") and is_sym(A(rest[-1])[0]):
+                b, _ = lhs_base(A(rest[-1])[1])
+                if b:
+                    out.append((A(rest[-1])[0]["s"], b))
         if not is_expr(x, "for"):
             continue
         spec = A(x)[0]
