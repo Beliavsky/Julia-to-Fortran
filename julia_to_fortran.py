@@ -1,0 +1,3646 @@
+#!/usr/bin/env python3
+"""julia_to_fortran.py -- a partial Julia to Fortran 2008 translator.
+
+Julia itself parses the source (jl_dump_ast.jl dumps Julia's Expr tree as
+JSON), and this program translates that tree. It handles the numerical subset
+of Julia that is common in packages such as QDLDL.jl and Clarabel.jl:
+functions, loops, conditionals, scalar and array arithmetic, broadcasting,
+indexing, structs, keyword and default arguments, multiple return values and
+mutating ("!") functions. Anything it cannot translate is marked with a
+"! TODO(j2f): ..." comment so that the output is a starting point for a
+manual port rather than a finished program.
+
+Usage:
+    python julia_to_fortran.py file.jl [-o file.f90] [--julia path/to/julia]
+
+Top-level definitions (functions, structs, constants) go into a Fortran
+module; top-level statements go into a main program that uses the module.
+"""
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+DEFAULT_JULIA = r"c:\programs\Julia-1.13.5\bin\julia.exe"
+
+
+# --------------------------------------------------------------------------
+# Running Julia to get the syntax tree
+# --------------------------------------------------------------------------
+
+def find_julia(opt=None):
+    for c in (opt, os.environ.get("JULIA"), shutil.which("julia"), DEFAULT_JULIA):
+        if c and Path(c).exists():
+            return c
+    raise SystemExit("cannot find julia: use --julia or set the JULIA environment variable")
+
+
+def dump_ast(julia, path):
+    cmd = [julia, "--startup-file=no", "--history-file=no",
+           str(HERE / "jl_dump_ast.jl"), str(path)]
+    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
+    if r.returncode != 0:
+        raise SystemExit(f"julia failed to parse {path}:\n{r.stderr}")
+    return json.loads(r.stdout)
+
+
+# --------------------------------------------------------------------------
+# Syntax tree helpers
+# --------------------------------------------------------------------------
+
+def is_expr(n, *heads):
+    return isinstance(n, dict) and "h" in n and (not heads or n["h"] in heads)
+
+
+def hd(n):
+    return n["h"] if is_expr(n) else None
+
+
+def A(n):
+    return n["a"]
+
+
+def is_sym(n, name=None):
+    return isinstance(n, dict) and "s" in n and (name is None or n["s"] == name)
+
+
+def is_line(n):
+    return isinstance(n, dict) and "ln" in n
+
+
+def is_int(n):
+    return isinstance(n, dict) and "i" in n
+
+
+def is_float(n):
+    return isinstance(n, dict) and ("f" in n or "f32" in n)
+
+
+def is_str(n):
+    return isinstance(n, str)
+
+
+def stmts_of(n):
+    """Statements of a block (or a single statement), line nodes included."""
+    if is_expr(n, "block"):
+        return A(n)
+    return [n]
+
+
+def real_stmts(n):
+    return [s for s in stmts_of(n) if not is_line(s)]
+
+
+def qname(n):
+    """Name of a function reference: f, Base.f, LinearAlgebra.f -> 'f'."""
+    if is_sym(n):
+        return n["s"]
+    if is_expr(n, ".") and len(A(n)) == 2 and isinstance(A(n)[1], dict) and "q" in A(n)[1]:
+        q = A(n)[1]["q"]
+        if is_sym(q):
+            return q["s"]
+    return None
+
+
+def call_name(n):
+    if is_expr(n, "call"):
+        return qname(A(n)[0])
+    return None
+
+
+def split_call_args(n):
+    """Positional and keyword arguments of a call node."""
+    pos, kw = [], []
+    for a in A(n)[1:]:
+        if is_expr(a, "parameters"):
+            for p in A(a):
+                if is_expr(p, "kw"):
+                    kw.append((A(p)[0]["s"], A(p)[1]))
+                elif is_sym(p):
+                    kw.append((p["s"], p))
+        elif is_expr(a, "kw"):
+            kw.append((A(a)[0]["s"], A(a)[1]))
+        else:
+            pos.append(a)
+    return pos, kw
+
+
+def walk(n):
+    """Yield every node of a tree, not descending into nested functions."""
+    yield n
+    if is_expr(n):
+        if hd(n) in ("function", "->"):
+            return
+        for a in A(n):
+            yield from walk(a)
+    elif isinstance(n, dict) and "q" in n:
+        yield from walk(n["q"])
+
+
+def jstr(n, depth=0):
+    """Rough Julia rendering of a node, for messages."""
+    if depth > 6:
+        return "..."
+    if is_sym(n):
+        return n["s"]
+    if is_int(n):
+        return n["i"]
+    if is_float(n):
+        return n.get("f", n.get("f32"))
+    if is_str(n):
+        return json.dumps(n)
+    if isinstance(n, bool):
+        return "true" if n else "false"
+    if n is None:
+        return "nothing"
+    if isinstance(n, dict) and "q" in n:
+        return ":" + jstr(n["q"], depth + 1)
+    if is_expr(n):
+        h, a = hd(n), A(n)
+        r = lambda x: jstr(x, depth + 1)
+        if h == "call":
+            return f"{r(a[0])}({', '.join(r(x) for x in a[1:])})"
+        if h == "ref":
+            return f"{r(a[0])}[{', '.join(r(x) for x in a[1:])}]"
+        if h == ".":
+            if len(a) == 2 and isinstance(a[1], dict) and "q" in a[1]:
+                return f"{r(a[0])}.{r(a[1]['q'])}"
+            return f"{r(a[0])}.({', '.join(r(x) for x in A(a[1]))})" if is_expr(a[1], "tuple") else "..."
+        if h in ("=", "+=", "-=", "*=", "/=", ".=", "&&", "||", "::"):
+            return f"{r(a[0])} {h} {r(a[1])}"
+        if h == "tuple":
+            return f"({', '.join(r(x) for x in a)})"
+        if h == "vect":
+            return f"[{', '.join(r(x) for x in a)}]"
+        if h == "curly":
+            return f"{r(a[0])}{{{', '.join(r(x) for x in a[1:])}}}"
+        return f"<{h}>"
+    return "?"
+
+
+# --------------------------------------------------------------------------
+# Names
+# --------------------------------------------------------------------------
+
+TRANSLIT = {
+    "α": "alpha", "β": "beta", "γ": "gamma", "δ": "delta", "ϵ": "epsilon",
+    "ε": "epsilon", "ζ": "zeta", "η": "eta", "θ": "theta", "ι": "iota",
+    "κ": "kappa", "λ": "lambda", "μ": "mu", "ν": "nu", "ξ": "xi", "π": "pi",
+    "ρ": "rho", "σ": "sigma", "τ": "tau", "υ": "upsilon", "φ": "phi",
+    "ϕ": "phi", "χ": "chi", "ψ": "psi", "ω": "omega",
+    "Γ": "Gamma", "Δ": "Delta", "Θ": "Theta", "Λ": "Lambda", "Ξ": "Xi",
+    "Π": "Pi", "Σ": "Sigma", "Φ": "Phi", "Ψ": "Psi", "Ω": "Omega",
+    "∇": "grad", "∂": "d", "′": "p", "″": "pp", "ℓ": "l",
+    "ᵢ": "i", "ⱼ": "j", "ₖ": "k", "ₙ": "n", "ₘ": "m", "ₓ": "x",
+    "\u0302": "hat", "\u0304": "bar", "\u0303": "tilde", "\u0307": "dot",
+    "!": "",
+}
+for _d in range(10):
+    TRANSLIT["₀₁₂₃₄₅₆₇₈₉"[_d]] = str(_d)
+    TRANSLIT["⁰¹²³⁴⁵⁶⁷⁸⁹"[_d]] = str(_d)
+
+# Names a translated identifier must not take: Fortran keywords and the
+# intrinsics this translator emits (a variable named "sum" would hide sum()).
+FORTRAN_AVOID = set("""
+abs acos aimag aint all allocatable allocate allocated anint any asin associate
+atan block call case ceiling char character class close cmplx common complex
+conjg contains continue cos cosh count cycle data deallocate dim dimension do
+dot_product double dp elemental else elseif end entry epsilon error exit exp
+floor format function go goto huge hypot iand ieee_is_finite ieee_is_nan
+ieee_value ieor if implicit in include index inout int integer intent interface
+ior kind lbound len log log10 logical matmul max maxloc maxval merge min minloc
+minval mod module modulo nint none norm2 not null open optional out pack parameter
+pointer precision present print private procedure product program public pure
+rank read real recursive reshape result return save select sign sin sinh size
+spacing spread sqrt stop subroutine sum tan tanh target then tiny transpose trim
+type ubound use value where while write
+achar acosh adjustl adjustr asinh atan2 atanh bessel_j0 bessel_j1 bge bit_size
+btest cpu_time cshift date_and_time dble digits dprod eoshift erf erfc
+exponent findloc fraction gamma iachar ibclr ibits ibset ichar
+image_index is_contiguous ishft ishftc lge lgt lle llt log_gamma maskl maskr merge_bits
+move_alloc nearest new_line parity popcnt radix random_number
+random_seed range repeat rrspacing scale scan selected_int_kind selected_real_kind
+set_exponent shape shifta shiftl shiftr storage_size system_clock trailz
+transfer unpack verify
+""".split())
+
+
+def translit(name):
+    out = []
+    prev_ascii_alnum = False
+    for ch in name:
+        if ch in TRANSLIT:
+            t = TRANSLIT[ch]
+            if len(t) > 1 and prev_ascii_alnum and not t.isdigit():
+                out.append("_")
+            out.append(t)
+            prev_ascii_alnum = bool(t) and t[-1].isalnum()
+        elif ch.isascii() and (ch.isalnum() or ch == "_"):
+            out.append(ch)
+            prev_ascii_alnum = ch.isalnum()
+        else:
+            out.append("_")
+            prev_ascii_alnum = False
+    s = re.sub(r"_+", "_", "".join(out))
+    if not s or not s[0].isalpha():
+        s = "v" + s
+    return s[:63]
+
+
+# --------------------------------------------------------------------------
+# Types
+# --------------------------------------------------------------------------
+
+BASE_ORDER = {"logical": 0, "integer": 1, "real": 2, "complex": 3}
+
+
+class Ty:
+    __slots__ = ("base", "rank", "dname")
+
+    def __init__(self, base, rank=0, dname=None):
+        self.base, self.rank, self.dname = base, rank, dname
+
+    def __eq__(self, o):
+        return isinstance(o, Ty) and (self.base, self.rank, self.dname) == (o.base, o.rank, o.dname)
+
+    def __hash__(self):
+        return hash((self.base, self.rank, self.dname))
+
+    def __repr__(self):
+        return f"Ty({self.base},{self.rank},{self.dname})"
+
+    def elem(self):
+        return Ty(self.base, 0, self.dname)
+
+    def r(self, rank):
+        return Ty(self.base, rank, self.dname)
+
+    @property
+    def known(self):
+        return self.base not in ("unknown", "none")
+
+    def decl(self, dummy=False):
+        b = self.base
+        if b == "integer":
+            return "integer"
+        if b == "logical":
+            return "logical"
+        if b == "complex":
+            return "complex(dp)"
+        if b == "character":
+            return "character(len=*)" if dummy else "character(len=:), allocatable"
+        if b == "derived":
+            return f"type({self.dname})"
+        return "real(dp)"
+
+
+REAL, INT, LOG, CPLX, STR = Ty("real"), Ty("integer"), Ty("logical"), Ty("complex"), Ty("character")
+UNK, NONE = Ty("unknown"), Ty("none")
+
+
+def unify(a, b):
+    if a is None or not a.known:
+        return b if b is not None else a
+    if b is None or not b.known:
+        return a
+    if a == b:
+        return a
+    rank = max(a.rank, b.rank)
+    if a.base in BASE_ORDER and b.base in BASE_ORDER:
+        base = a.base if BASE_ORDER[a.base] >= BASE_ORDER[b.base] else b.base
+        if base == "logical":
+            base = "integer"
+        return Ty(base, rank)
+    return a.r(rank)
+
+
+def promote(a, b):
+    """Result type of arithmetic between a and b."""
+    if not a.known:
+        return b.r(max(a.rank, b.rank)) if b.known else UNK
+    if not b.known:
+        return a
+    base_a = "integer" if a.base == "logical" else a.base
+    base_b = "integer" if b.base == "logical" else b.base
+    if base_a in BASE_ORDER and base_b in BASE_ORDER:
+        base = base_a if BASE_ORDER[base_a] >= BASE_ORDER[base_b] else base_b
+    else:
+        base = base_a
+    return Ty(base, max(a.rank, b.rank))
+
+
+FLOAT_NAMES = {"Float64", "Float32", "Float16", "AbstractFloat", "Real", "Number",
+               "BigFloat", "Any"}
+INT_NAMES = {"Int", "Int64", "Int32", "Int16", "Int8", "UInt", "UInt64", "UInt32",
+             "Integer", "Signed", "Unsigned", "Csize_t", "Cint"}
+VEC_NAMES = {"Vector", "AbstractVector", "DenseVector", "StridedVector", "SubArray"}
+MAT_NAMES = {"Matrix", "AbstractMatrix", "DenseMatrix", "StridedMatrix", "Symmetric"}
+ARR_NAMES = {"Array", "AbstractArray", "DenseArray", "StridedArray"}
+
+
+# --------------------------------------------------------------------------
+# Expressions
+# --------------------------------------------------------------------------
+
+P_OR, P_AND, P_NOT, P_CMP, P_CAT, P_UNARY, P_ADD, P_MUL, P_POW, P_ATOM = 1, 2, 3, 4, 5, 5.5, 6, 7, 8, 10
+
+
+class E:
+    __slots__ = ("code", "ty", "prec")
+
+    def __init__(self, code, ty, prec=P_ATOM):
+        self.code, self.ty, self.prec = code, ty, prec
+
+    def __repr__(self):
+        return f"E({self.code!r},{self.ty})"
+
+
+def paren(e, min_prec):
+    return f"({e.code})" if e.prec < min_prec else e.code
+
+
+def fmt_real(s):
+    """Julia Float64 repr -> Fortran real(dp) literal."""
+    if s in ("Inf", "-Inf", "NaN"):
+        return None
+    neg = s.startswith("-")
+    s = s.lstrip("-")
+    if "e" in s:
+        m, e = s.split("e")
+        if "." not in m:
+            m += ".0"
+        out = f"{m}e{e}_dp"
+    else:
+        if "." not in s:
+            s += ".0"
+        out = f"{s}_dp"
+    return ("-" + out) if neg else out
+
+
+def as_real(e):
+    """Convert an expression to real(dp) if it is integer."""
+    if e.ty.base == "integer" or e.ty.base == "logical":
+        if re.fullmatch(r"-?\d+", e.code):
+            return E(e.code + ".0_dp", REAL.r(e.ty.rank), P_UNARY if e.code.startswith("-") else P_ATOM)
+        return E(f"real({e.code}, dp)", REAL.r(e.ty.rank))
+    return e
+
+
+def fstring(s):
+    return '"' + s.replace('"', '""') + '"'
+
+
+# --------------------------------------------------------------------------
+# Program structure
+# --------------------------------------------------------------------------
+
+class Param:
+    def __init__(self, jname, tynode, default=None, keyword=False):
+        self.jname = jname
+        self.tynode = tynode
+        self.default = default
+        self.keyword = keyword
+        self.ty = None          # declared or inferred type
+        self.declared = False   # type came from an annotation
+        self.callsite = None    # type seen at call sites
+        self.callsite_prev = None
+
+
+class Proc:
+    def __init__(self, jname, params, body, where, line, file):
+        self.jname = jname
+        self.params = params
+        self.body = body
+        self.where = where      # type parameter name -> Ty
+        self.line = line
+        self.file = file
+        self.fname = None
+        self.kind = "function"  # or "subroutine"
+        self.ret_param = None   # index of param returned by a ! function
+        self.n_out = 0          # number of outputs for tuple returns
+        self.out_names = []     # Julia names of out variables (or None)
+        self.result_jname = None
+        self.ret_ty = UNK
+        self.out_tys = []
+        self.local_tys = {}
+        self.intents = {}       # param jname -> 'in' / 'inout'
+        self.rebound = set()
+        self.grown = set()      # params that need to be allocatable
+        self.elemental = False
+        self.generic = None     # generic name if one of several methods
+
+
+class Struct:
+    def __init__(self, jname, fields, mutable, where, line, file):
+        self.jname = jname
+        self.fields = fields    # list of (jname, tynode)
+        self.mutable = mutable
+        self.where = where
+        self.line = line
+        self.file = file
+        self.fname = translit(jname) + "_t"
+        self.ftys = {}          # field jname -> Ty
+        self.fnames = {}        # field jname -> Fortran name
+
+
+class Var:
+    def __init__(self, jname, fname, ty, role):
+        self.jname, self.fname, self.ty, self.role = jname, fname, ty, role
+        self.optional = False
+        self.intent = None
+        self.alloc = False
+        self.note = None
+        self.nothing_default = False
+
+
+# --------------------------------------------------------------------------
+# Comments
+# --------------------------------------------------------------------------
+
+class Comments:
+    def __init__(self):
+        self.by_file = {}
+
+    def add(self, file, pairs):
+        self.by_file[file] = sorted((ln, txt) for ln, txt in pairs)
+
+    def take(self, file, lo, hi):
+        """Remove and return comments with lo <= line <= hi."""
+        lst = self.by_file.get(file, [])
+        out = [c for c in lst if lo <= c[0] <= hi]
+        if out:
+            self.by_file[file] = [c for c in lst if not (lo <= c[0] <= hi)]
+        return out
+
+
+def fortran_comment_lines(text):
+    t = text
+    if t.startswith("#="):
+        t = t[2:-2] if t.endswith("=#") else t[2:]
+        return ["! " + x.rstrip() for x in t.strip("\n").split("\n")]
+    return ["!" + t[1:]]
+
+
+# --------------------------------------------------------------------------
+# Procedure / program context
+# --------------------------------------------------------------------------
+
+class Ctx:
+    def __init__(self, tr, proc, final):
+        self.tr = tr
+        self.proc = proc
+        self.final = final
+        self.vars = {}
+        self.order = []
+        self.lower = set(tr.global_lower)
+        self.lines = []
+        self.ind = 1
+        self.todos = []
+        self.end_stack = []
+        self.loop_depth = 0
+        self.file = proc.file if proc else tr.main_file
+        self.line = proc.line if proc else 0
+        self.lo_line = self.line
+        self.hi_line = 10 ** 9
+        self.tmp_n = 0
+
+    # ---- variables
+    def unique(self, base):
+        name = base
+        k = 1
+        while name.lower() in self.lower:
+            k += 1
+            name = f"{base}_{k}"
+        self.lower.add(name.lower())
+        return name
+
+    def fname_for(self, jname):
+        base = translit(jname)
+        if base.lower() in FORTRAN_AVOID:
+            base += "_"
+        return self.unique(base)
+
+    def var(self, jname, ty=None, role="local"):
+        v = self.vars.get(jname)
+        if v is None:
+            if ty is None and self.proc is not None:
+                ty = self.proc.local_tys.get(jname)
+            v = Var(jname, self.fname_for(jname), ty or UNK, role)
+            self.vars[jname] = v
+            self.order.append(jname)
+        elif ty is not None:
+            v.ty = unify(v.ty, ty)
+        return v
+
+    def tmp(self, ty, base="tmp"):
+        self.tmp_n += 1
+        j = f"#{base}{self.tmp_n}"
+        v = Var(j, self.unique(f"{base}{self.tmp_n}_"), ty, "local")
+        self.vars[j] = v
+        self.order.append(j)
+        return v
+
+    # ---- output
+    def emit(self, line):
+        if self.todos:
+            for t in self.todos:
+                self.lines.append("   " * self.ind + f"! TODO(j2f): {t}")
+            self.todos = []
+        self.lines.append("   " * self.ind + line)
+
+    def todo(self, msg):
+        if self.final:
+            if msg not in self.todos:
+                self.todos.append(msg)
+            self.tr.n_todo += 1
+
+    def flush_todos(self):
+        if self.todos:
+            for t in self.todos:
+                self.lines.append("   " * self.ind + f"! TODO(j2f): {t}")
+            self.todos = []
+
+    def source_line(self):
+        return self.tr.source_line(self.file, self.line)
+
+
+# --------------------------------------------------------------------------
+# The translator
+# --------------------------------------------------------------------------
+
+ELEMENTAL_MATH = {"sqrt": "sqrt", "exp": "exp", "log": "log", "log10": "log10",
+                  "sin": "sin", "cos": "cos", "tan": "tan", "asin": "asin",
+                  "acos": "acos", "sinh": "sinh", "cosh": "cosh", "tanh": "tanh",
+                  "abs": "abs", "atan": "atan", "hypot": "hypot",
+                  "asinh": "asinh", "acosh": "acosh", "atanh": "atanh",
+                  "erf": "erf", "erfc": "erfc", "gamma": "gamma", "conj": "conjg",
+                  "real": "real", "imag": "aimag"}
+
+STRIP_MACROS = {"@inbounds", "@views", "@view", "@simd", "@inline", "@noinline",
+                "@fastmath", "@propagate_inbounds", "@inline_meta", "@polly",
+                "@turbo", "@avx", "@timeit", "@time", "@elapsed", "@static",
+                "@nospecialize", "@specialize"}
+
+MUTATING_BUILTINS = {"fill!", "copyto!", "copy!", "push!", "append!", "resize!",
+                     "empty!", "mul!", "lmul!", "rmul!", "ldiv!", "sort!",
+                     "reverse!", "permute!", "setindex!", "pop!", "insert!",
+                     "deleteat!", "axpy!", "axpby!", "map!", "broadcast!",
+                     "zero!", "scale!", "randn!", "rand!", "cumsum!"}
+
+GROWING_BUILTINS = {"push!", "append!", "resize!", "empty!", "insert!",
+                    "deleteat!", "pop!"}
+
+STATEMENT_CALLS = {"println", "print", "error", "throw", "show", "display",
+                   "printstyled", "flush", "rethrow"}
+
+HELPERS = {
+    "j2f_sign": """\
+elemental function j2f_sign(x) result(s)
+   ! Julia sign(): -1, 0 or 1 with the type of x
+   real(dp), intent(in) :: x
+   real(dp) :: s
+   if (x > 0.0_dp) then
+      s = 1.0_dp
+   else if (x < 0.0_dp) then
+      s = -1.0_dp
+   else
+      s = 0.0_dp
+   end if
+end function j2f_sign""",
+    "j2f_isign": """\
+elemental function j2f_isign(x) result(s)
+   ! Julia sign() for integers
+   integer, intent(in) :: x
+   integer :: s
+   s = merge(1, merge(-1, 0, x < 0), x > 0)
+end function j2f_isign""",
+    "j2f_cumsum": """\
+pure function j2f_cumsum(x) result(y)
+   ! Julia cumsum() for a real vector
+   real(dp), intent(in) :: x(:)
+   real(dp) :: y(size(x))
+   integer :: i
+   if (size(x) == 0) return
+   y(1) = x(1)
+   do i = 2, size(x)
+      y(i) = y(i-1) + x(i)
+   end do
+end function j2f_cumsum""",
+    "j2f_range": """\
+pure function j2f_range(first, last, step) result(r)
+   ! Julia first:step:last as an integer vector
+   integer, intent(in) :: first, last
+   integer, intent(in), optional :: step
+   integer, allocatable :: r(:)
+   integer :: i, s
+   s = 1
+   if (present(step)) s = step
+   r = [(i, i = first, last, s)]
+end function j2f_range""",
+    "j2f_fld": """\
+elemental function j2f_fld(a, b) result(q)
+   ! Julia fld(): integer division rounding toward -infinity
+   integer, intent(in) :: a, b
+   integer :: q
+   q = (a - modulo(a, b)) / b
+end function j2f_fld""",
+    "j2f_cld": """\
+elemental function j2f_cld(a, b) result(q)
+   ! Julia cld(): integer division rounding toward +infinity
+   integer, intent(in) :: a, b
+   integer :: q
+   q = -((-a - modulo(-a, b)) / b)
+end function j2f_cld""",
+}
+
+SPARSE_TYPE = """\
+type :: sparse_csc
+   ! Julia SparseMatrixCSC: compressed sparse column storage, 1-based
+   integer :: m = 0, n = 0
+   integer, allocatable :: colptr(:), rowval(:)
+   real(dp), allocatable :: nzval(:)
+end type sparse_csc"""
+
+
+class Translator:
+    def __init__(self, julia, main_path):
+        self.julia = julia
+        self.main_file = str(main_path)
+        self.sources = {}
+        self.comments = Comments()
+        self.items = []          # top-level items in order: (kind, obj, file, line)
+        self.procs = {}          # julia name -> [Proc]
+        self.structs = {}        # julia name -> Struct
+        self.consts = {}         # julia name -> (fname, node, file, line)
+        self.module_name = None
+        self.script = []         # (file, line, stmt)
+        self.global_lower = set()
+        self.helpers = set()
+        self.uses_ieee = False
+        self.uses_sparse = False
+        self.uses_pi = False
+        self.n_todo = 0
+        self.top_todos = []
+        self.debug = False
+
+    # ---- input
+    def load(self, path):
+        path = Path(path)
+        d = dump_ast(self.julia, path)
+        key = str(path)
+        self.sources[key] = path.read_text(encoding="utf-8").split("\n")
+        self.comments.add(key, d["comments"])
+        return key, d["ast"]
+
+    def source_line(self, file, line):
+        lines = self.sources.get(file)
+        if lines and 1 <= line <= len(lines):
+            return lines[line - 1].strip()
+        return ""
+
+    def collect(self, file, node, line=0):
+        """Gather the top-level items of a file (and any included files)."""
+        for s in A(node) if is_expr(node, "toplevel", "block") else [node]:
+            if is_line(s):
+                line = s["ln"]
+                continue
+            self.collect_item(file, s, line)
+
+    def collect_item(self, file, s, line):
+        h = hd(s)
+        if h in ("toplevel", "block"):
+            self.collect(file, s, line)
+        elif h == "module":
+            name = A(s)[1]["s"]
+            if self.module_name is None:
+                self.module_name = name
+            self.items.append(("comment", f"Julia module {name}", file, line))
+            self.collect(file, A(s)[2], line)
+        elif h == "function" or (h == "=" and is_function_lhs(A(s)[0])):
+            self.collect_function(file, s, line)
+        elif h == "struct":
+            self.collect_struct(file, s, line)
+        elif h == "const":
+            inner = A(s)[0]
+            if is_expr(inner, "=") and is_sym(A(inner)[0]):
+                jn = A(inner)[0]["s"]
+                self.consts[jn] = [None, A(inner)[1], file, line]
+                self.items.append(("const", jn, file, line))
+            else:
+                self.items.append(("todo", "unsupported const", file, line))
+        elif h in ("using", "import", "export", "public"):
+            self.items.append(("comment", "Julia: " + self.source_line(file, line), file, line))
+        elif h == "abstract":
+            self.items.append(("todo", "abstract type: map to a Fortran abstract type "
+                               "with type-bound procedures: " + self.source_line(file, line),
+                               file, line))
+        elif h == "macrocall":
+            m = qname(A(s)[0]) or ""
+            if m in ("@doc", "Core.@doc") or m == "@doc":
+                rest = [a for a in A(s)[1:] if not is_line(a)]
+                if len(rest) >= 2:
+                    doc = rest[0] if is_str(rest[0]) else None
+                    if doc:
+                        self.items.append(("doc", doc, file, line))
+                    self.collect_item(file, rest[1], line)
+                return
+            if m in STRIP_MACROS or m in ("@kwdef", "Base.@kwdef"):
+                rest = [a for a in A(s)[1:] if not is_line(a)]
+                self.collect_item(file, rest[0], line)
+                return
+            self.script.append((file, line, s))
+            self.items.append(("script", s, file, line))
+        elif h == "call" and call_name(s) == "include":
+            arg = A(s)[1]
+            if is_str(arg):
+                sub = Path(file).parent / arg
+                key, ast = self.load(sub)
+                self.items.append(("comment", f"included from {arg}", key, 0))
+                self.collect(key, ast)
+            else:
+                self.items.append(("todo", "include with computed path", file, line))
+        else:
+            self.script.append((file, line, s))
+            self.items.append(("script", s, file, line))
+
+    def collect_function(self, file, s, line):
+        sig, body = A(s)[0], (A(s)[1] if len(A(s)) > 1 else None)
+        if body is None:
+            self.items.append(("comment", "Julia: " + self.source_line(file, line), file, line))
+            return
+        where = {}
+        ret_note = None
+        while is_expr(sig, "where", "::"):
+            if hd(sig) == "where":
+                for w in A(sig)[1:]:
+                    self.add_where(where, w)
+            else:
+                ret_note = A(sig)[1]
+            sig = A(sig)[0]
+        if not is_expr(sig, "call"):
+            self.items.append(("todo", "unsupported function form: " + self.source_line(file, line), file, line))
+            return
+        fn = A(sig)[0]
+        name = qname(fn) if not is_expr(fn, "curly") else qname(A(fn)[0])
+        if name is None or (is_expr(fn, ".") and qname(fn) != name) or is_expr(fn, "::"):
+            self.items.append(("todo", "method on a qualified name or callable object: "
+                               + self.source_line(file, line), file, line))
+            return
+        if is_expr(fn, "."):
+            self.items.append(("todo", f"extends {jstr(fn)}: translated as a plain procedure {name}", file, line))
+        params = []
+        for a in A(sig)[1:]:
+            if is_expr(a, "parameters"):
+                for p in A(a):
+                    params.append(make_param(p, keyword=True))
+            else:
+                params.append(make_param(a))
+        params = [q for q in params if q is None or not q.keyword] + \
+            [q for q in params if q is not None and q.keyword]
+        if any(p is None for p in params):
+            self.items.append(("todo", "unsupported parameter list: " + self.source_line(file, line), file, line))
+            return
+        if not is_expr(body, "block"):
+            body = {"h": "block", "a": [{"ln": line}, body]}
+        p = Proc(name, params, body, where, line, file)
+        self.procs.setdefault(name, []).append(p)
+        self.items.append(("proc", p, file, line))
+
+    def add_where(self, where, w):
+        if is_expr(w, "curly") or is_expr(w, "braces"):
+            for x in A(w):
+                self.add_where(where, x)
+            return
+        if is_sym(w):
+            where[w["s"]] = REAL
+        elif is_expr(w, "<:"):
+            nm = A(w)[0]["s"] if is_sym(A(w)[0]) else None
+            if nm:
+                where[nm] = self.type_of_typenode(A(w)[1], {}) or REAL
+                if where[nm].base not in ("real", "integer", "logical", "complex"):
+                    where[nm] = where[nm]
+        elif is_expr(w, "comparison"):
+            pass
+
+    def collect_struct(self, file, s, line):
+        mutable, name_node, body = A(s)
+        where = {}
+        if is_expr(name_node, "<:"):
+            name_node = A(name_node)[0]
+        if is_expr(name_node, "curly"):
+            for w in A(name_node)[1:]:
+                self.add_where(where, w)
+            name_node = A(name_node)[0]
+        jname = name_node["s"]
+        fields = []
+        inner_ctors = False
+        for f in stmts_of(body):
+            if is_line(f):
+                continue
+            if is_expr(f, "::"):
+                fields.append((A(f)[0]["s"], A(f)[1]))
+            elif is_sym(f):
+                fields.append((f["s"], None))
+            elif is_expr(f, "=") and is_expr(A(f)[0], "::"):
+                fields.append((A(A(f)[0])[0]["s"], A(A(f)[0])[1]))   # @kwdef default
+            elif is_expr(f, "=") and is_sym(A(f)[0]):
+                fields.append((A(f)[0]["s"], None))
+            elif is_expr(f, "function", "="):
+                inner_ctors = True
+        st = Struct(jname, fields, mutable is True, where, line, file)
+        st.inner_ctors = inner_ctors
+        self.structs[jname] = st
+        self.items.append(("struct", st, file, line))
+
+    # ---- types
+    def type_of_typenode(self, n, where):
+        """Ty for a Julia type expression, or None if unknown."""
+        if n is None:
+            return None
+        if is_sym(n):
+            s = n["s"]
+            if s in where:
+                return where[s]
+            if s in FLOAT_NAMES:
+                return REAL
+            if s in INT_NAMES:
+                return INT
+            if s == "Bool":
+                return LOG
+            if s in ("String", "AbstractString", "Symbol", "Char"):
+                return STR
+            if s in ("Complex", "ComplexF64", "ComplexF32"):
+                return CPLX
+            if s in VEC_NAMES:
+                return REAL.r(1)
+            if s in MAT_NAMES:
+                return REAL.r(2)
+            if s in ("SparseMatrixCSC", "AbstractSparseMatrix"):
+                self.uses_sparse = True
+                return Ty("derived", 0, "sparse_csc")
+            if s in self.structs:
+                return Ty("derived", 0, self.structs[s].fname)
+            return None
+        if is_expr(n, "curly"):
+            base = qname(A(n)[0])
+            targs = A(n)[1:]
+            if base in VEC_NAMES:
+                el = self.type_of_typenode(targs[0], where) if targs else REAL
+                return (el or REAL).r(1) if (el is None or el.rank == 0) else None
+            if base in MAT_NAMES:
+                el = self.type_of_typenode(targs[0], where) if targs else REAL
+                return (el or REAL).r(2)
+            if base in ARR_NAMES:
+                el = self.type_of_typenode(targs[0], where) if targs else REAL
+                rank = int(targs[1]["i"]) if len(targs) > 1 and is_int(targs[1]) else 1
+                return (el or REAL).r(rank)
+            if base in ("SparseMatrixCSC", "AbstractSparseMatrix"):
+                self.uses_sparse = True
+                return Ty("derived", 0, "sparse_csc")
+            if base == "Complex":
+                return CPLX
+            if base == "Union":
+                inner = [t for t in targs if not is_sym(t, "Nothing") and not is_sym(t, "Missing")]
+                if len(inner) == 1:
+                    return self.type_of_typenode(inner[0], where)
+                return None
+            if base == "Type":
+                return Ty("type")
+            if base in ("Ref", "RefValue") and targs:
+                return self.type_of_typenode(targs[0], where)
+            if base in self.structs:
+                return Ty("derived", 0, self.structs[base].fname)
+            return None
+        if is_expr(n, "."):
+            return self.type_of_typenode({"s": qname(n)}, where) if qname(n) else None
+        return None
+
+    # ---- analysis
+    def setup(self):
+        names = set()
+        for name, st in self.structs.items():
+            names.add(st.fname.lower())
+        for name, methods in sorted(self.procs.items(), key=lambda kv: kv[0].startswith("_")):
+            base = translit(name.lstrip("_") or name)
+            if name.startswith("_") and (base.lower() in names or
+                                         translit(name.lstrip("_")) in [translit(n) for n in self.procs if n != name]):
+                base += "_impl"
+            if base.lower() in FORTRAN_AVOID or base.lower() in names:
+                base += "_jl"
+            if name.endswith("!") and name[:-1] in self.procs:
+                base += "_inplace"
+            if len(methods) == 1:
+                methods[0].fname = base
+                names.add(base.lower())
+            else:
+                names.add(base.lower())
+                for k, m in enumerate(methods, 1):
+                    m.fname = f"{base}_{k}"
+                    m.generic = base
+                    names.add(m.fname.lower())
+        for jn, c in self.consts.items():
+            fn = translit(jn)
+            if fn.lower() in FORTRAN_AVOID or fn.lower() in names:
+                fn += "_c"
+            c[0] = fn
+            names.add(fn.lower())
+        if self.module_name is None:
+            stem = translit(Path(self.main_file).stem)
+            self.module_name = stem + "_mod"
+        else:
+            self.module_name = translit(self.module_name)
+            if self.module_name.lower() in names:
+                self.module_name += "_mod"
+        names.add(self.module_name.lower())
+        names.update({"dp", "j2f_sign", "j2f_isign", "j2f_cumsum", "j2f_range",
+                      "j2f_fld", "j2f_cld", "sparse_csc", "pi", "discard_"})
+        self.global_lower = names
+        for st in [o for k, o, f, l in self.items if k == "struct"]:
+            for fj, tn in st.fields:
+                t = self.type_of_typenode(tn, st.where)
+                st.ftys[fj] = t if t is not None else UNK
+                fn = translit(fj)
+                if fn.lower() in FORTRAN_AVOID:
+                    fn += "_"
+                st.fnames[fj] = fn
+        for methods in self.procs.values():
+            for p in methods:
+                self.setup_proc(p)
+
+    def setup_proc(self, p):
+        for prm in p.params:
+            t = self.type_of_typenode(prm.tynode, p.where)
+            if t is not None and t.base != "type":
+                prm.ty, prm.declared = t, True
+            elif t is not None and t.base == "type":
+                prm.ty, prm.declared = Ty("type"), True
+        add_implicit_return(p.body, top=True)
+        rets = [r for r in walk(p.body) if is_expr(r, "return")]
+        vals = [A(r)[0] if A(r) else None for r in rets]
+        vals = [v for v in vals if v is not None and not is_sym(v, "nothing")]
+        pnames = [prm.jname for prm in p.params]
+        if not vals:
+            p.kind = "subroutine"
+            return
+        if p.jname.endswith("!") and all(is_sym(v) and v["s"] in pnames for v in vals) \
+                and len({v["s"] for v in vals}) == 1:
+            p.kind = "subroutine"
+            p.ret_param = pnames.index(vals[0]["s"])
+            return
+        tuples = [v for v in vals if is_expr(v, "tuple")]
+        if tuples:
+            p.kind = "subroutine"
+            n = len(A(tuples[0]))
+            p.n_out = n
+            names = []
+            for k in range(n):
+                cands = {A(v)[k]["s"] if is_expr(v, "tuple") and len(A(v)) > k and is_sym(A(v)[k]) else None
+                         for v in vals}
+                c = cands.pop() if len(cands) == 1 else None
+                if c is not None and (c in pnames or c in names):
+                    c = None
+                names.append(c)
+            p.out_names = names
+            return
+        p.kind = "function"
+        cands = {v["s"] if is_sym(v) else None for v in vals}
+        c = cands.pop() if len(cands) == 1 else None
+        if c is not None and c not in pnames and c not in self.consts:
+            p.result_jname = c
+
+    def analyze(self):
+        self.setup()
+        all_procs = [p for ms in self.procs.values() for p in ms]
+        for _ in range(4):
+            for p in all_procs:
+                for prm in p.params:
+                    if prm.callsite is not None:
+                        prm.callsite_prev = prm.callsite
+                    prm.callsite = None
+            for p in all_procs:
+                self.safe(self.gen_proc, p, False)
+            self.safe(self.gen_main, False)
+
+    def safe(self, f, *args):
+        try:
+            return f(*args)
+        except Exception:
+            if self.debug:
+                raise
+            return None
+
+    # ---- method lookup
+    def struct_from_fields(self, body, name):
+        """The one struct that has every field accessed on variable name, if any."""
+        fields = {A(x)[1]["q"]["s"] for x in walk(body)
+                  if field_access(x) and is_sym(A(x)[0], name) and is_sym(A(x)[1]["q"])}
+        if not fields:
+            return None
+        cands = [st for st in self.structs.values() if fields <= set(st.ftys)]
+        return cands[0] if len(cands) == 1 else None
+
+    def resolve(self, name, arg_tys, nkw=0):
+        methods = self.procs.get(name)
+        if not methods:
+            return None
+        if len(methods) == 1:
+            return methods[0]
+        best, best_score = None, -1
+        for m in methods:
+            pos = [p for p in m.params if not p.keyword]
+            req = [p for p in pos if p.default is None]
+            if not (len(req) <= len(arg_tys) <= len(pos)):
+                continue
+            score = 1
+            for prm, t in zip(pos, arg_tys):
+                if prm.ty is not None and t is not None and t.known:
+                    if prm.ty == t:
+                        score += 3
+                    elif prm.ty.rank == t.rank:
+                        score += 1
+                    else:
+                        score -= 5
+            if score > best_score:
+                best, best_score = m, score
+        return best or methods[0]
+
+    # ---- procedure generation
+    def new_ctx(self, p, final):
+        ctx = Ctx(self, p, final)
+        for prm in p.params:
+            t = prm.ty if prm.declared else (prm.callsite or prm.callsite_prev or prm.ty)
+            v = ctx.var(prm.jname, t if t is not None else UNK, role="param")
+            if prm.default is not None or prm.keyword:
+                v.optional = True
+            if is_sym(prm.default, "nothing"):
+                v.nothing_default = True
+        return ctx
+
+    def gen_proc(self, p, final):
+        ctx = self.new_ctx(p, final)
+        # usage hints for untyped parameters
+        for prm in p.params:
+            v = ctx.vars[prm.jname]
+            if not v.ty.known:
+                r = index_rank_hint(p.body, prm.jname)
+                base = "integer" if used_as_index(p.body, prm.jname) else "real"
+                st = self.struct_from_fields(p.body, prm.jname)
+                if st is not None:
+                    v.ty = Ty("derived", 0, st.fname)
+                elif r:
+                    v.ty = Ty(base, r)
+                elif base == "integer":
+                    v.ty = INT
+                elif prm.default is not None and not is_sym(prm.default, "nothing"):
+                    v.ty = self.expr(ctx, prm.default).ty
+        # out variables
+        if p.kind == "subroutine" and p.n_out:
+            for k, nm in enumerate(p.out_names):
+                if nm is not None:
+                    ctx.var(nm, UNK, role="out")
+                else:
+                    ctx.vars[f"#out{k}"] = Var(f"#out{k}", ctx.unique(f"out{k + 1}"), UNK, "out")
+                    ctx.order.append(f"#out{k}")
+        if p.kind == "function":
+            if p.result_jname:
+                ctx.var(p.result_jname, UNK, role="result")
+            else:
+                rn = ctx.unique("res")
+                ctx.vars["#res"] = Var("#res", rn, UNK, "result")
+                ctx.order.append("#res")
+        # optional arguments: body uses a local copy
+        prologue_ind = ctx.ind
+        ctx.lo_line = p.line
+        self.block(ctx, p.body, top=True)
+        ctx.flush_todos()
+        body_lines = ctx.lines
+        # remember types
+        for jn, v in ctx.vars.items():
+            if not jn.startswith("#") and v.ty.known:
+                p.local_tys[jn] = v.ty
+        for prm in p.params:
+            v = ctx.vars[prm.jname]
+            if not prm.declared:
+                prm.ty = v.ty if v.ty.known else prm.ty
+        # intents
+        mut, reb, grown = mutation_info(p.body, self)
+        p.rebound = {prm.jname for prm in p.params if prm.jname in reb and prm.jname not in mut}
+        p.grown = {prm.jname for prm in p.params if prm.jname in grown}
+        for prm in p.params:
+            p.intents[prm.jname] = "inout" if prm.jname in mut else "in"
+        if p.kind == "function":
+            rv = ctx.vars[p.result_jname] if p.result_jname else ctx.vars["#res"]
+            if rv.ty.known:
+                p.ret_ty = rv.ty
+        if p.n_out:
+            tys = []
+            for k, nm in enumerate(p.out_names):
+                v = ctx.vars[nm] if nm is not None else ctx.vars[f"#out{k}"]
+                tys.append(v.ty)
+            p.out_tys = [t if t.known else (p.out_tys[k] if k < len(p.out_tys) else UNK)
+                         for k, t in enumerate(tys)]
+        if not final:
+            return None
+        return self.proc_text(p, ctx, body_lines)
+
+    def proc_text(self, p, ctx, body_lines):
+        out = []
+        dummies = []
+        decls = []
+        prologue = []
+        for prm in p.params:
+            v = ctx.vars[prm.jname]
+            dname = v.fname
+            optional = v.optional
+            local_copy = (optional and not v.nothing_default) or prm.jname in p.rebound
+            if local_copy:
+                # the dummy keeps the Julia name (for keyword calls); the body uses a copy
+                dname = translit(prm.jname)
+                if dname.lower() in FORTRAN_AVOID:
+                    dname += "_"
+                if dname == v.fname:
+                    v.fname = ctx.unique(dname + "_")
+                    body_lines = rename_in_lines(body_lines, dname, v.fname)
+            dummies.append(dname)
+            ty = v.ty
+            if not ty.known:
+                decls.append(f"   ! j2f: type of argument {prm.jname} not inferred, assumed real(dp)")
+                ty = REAL.r(ty.rank)
+            if ty.base == "type":
+                decls.append(f"   ! TODO(j2f): type argument {prm.jname} has no Fortran counterpart")
+                ty = INT
+            intent = p.intents.get(prm.jname, "in")
+            if local_copy:
+                intent = "in"
+            alloc = prm.jname in p.grown
+            decls.append("   " + decl_line(ty, dname, intent=intent, optional=optional,
+                                           dummy=True, alloc=alloc))
+            if local_copy:
+                lv = Var(prm.jname, v.fname, ty, "local")
+                lv.alloc = ty.rank > 0
+                decls.append("   " + decl_line(ty, v.fname, alloc=ty.rank > 0))
+                if optional:
+                    if prm.default is not None:
+                        dctx = ctx
+                        dctx.final = True
+                        d = self.expr(dctx, prm.default)
+                        dctx.todos = []
+                        dcode = convert_to(d, ty).code
+                        prologue.append(f"   {v.fname} = {dcode}")
+                        prologue.append(f"   if (present({dname})) {v.fname} = {dname}")
+                    else:
+                        prologue.append(f"   if (present({dname})) {v.fname} = {dname}")
+                        prologue.append(f"   ! TODO(j2f): required keyword argument {prm.jname} has no default")
+                else:
+                    prologue.append(f"   {v.fname} = {dname}")
+        result_line = ""
+        if p.kind == "function":
+            rv = ctx.vars[p.result_jname] if p.result_jname else ctx.vars["#res"]
+            rt = rv.ty if rv.ty.known else REAL
+            decls.append("   " + decl_line(rt, rv.fname, alloc=rt.rank > 0))
+            result_line = f" result({rv.fname})"
+        if p.n_out:
+            for k, nm in enumerate(p.out_names):
+                v = ctx.vars[nm] if nm is not None else ctx.vars[f"#out{k}"]
+                dummies.append(v.fname)
+                t = v.ty if v.ty.known else REAL
+                decls.append("   " + decl_line(t, v.fname, intent="out", alloc=t.rank > 0, dummy=True))
+        for jn in ctx.order:
+            v = ctx.vars[jn]
+            if v.role in ("param", "result", "out"):
+                continue
+            t = v.ty
+            if not t.known:
+                decls.append(f"   ! j2f: type of {jn.lstrip('#')} not inferred, assumed real(dp)")
+                t = REAL.r(t.rank)
+            if t.base == "type":
+                continue
+            decls.append("   " + decl_line(t, v.fname, alloc=t.rank > 0))
+        prefix = ""
+        if p.elemental and p.kind == "function":
+            prefix = "elemental "
+        head = f"{prefix}{p.kind} {p.fname}({', '.join(dummies)}){result_line}"
+        out.extend(wrap_line(head))
+        out.extend(decls)
+        out.extend(prologue)
+        out.extend(body_lines)
+        out.append(f"end {p.kind} {p.fname}")
+        return out
+
+    def gen_main(self, final):
+        if not self.script:
+            return None
+        if not hasattr(self, "main_tys"):
+            self.main_tys = {}
+        fake = Proc("main", [], None, {}, self.script[0][1], self.script[0][0])
+        fake.local_tys = self.main_tys
+        ctx = Ctx(self, fake, final)
+        for file, line, s in self.script:
+            ctx.file = file
+            if final:
+                for _, txt in self.comments.take(file, ctx.lo_line, line):
+                    for cl in fortran_comment_lines(txt):
+                        ctx.lines.append("   " + cl)
+            ctx.lo_line = line + 1
+            ctx.line = line
+            self.stmt(ctx, s)
+            ctx.flush_todos()
+        if final:
+            for _, txt in self.comments.take(self.main_file, ctx.lo_line, 10 ** 9):
+                for cl in fortran_comment_lines(txt):
+                    ctx.lines.append("   " + cl)
+        for jn, v in ctx.vars.items():
+            if not jn.startswith("#") and v.ty.known:
+                self.main_tys[jn] = v.ty
+        if not final:
+            return None
+        out = ["program main", f"use {self.module_name}", "implicit none"]
+        for jn in ctx.order:
+            v = ctx.vars[jn]
+            t = v.ty
+            if t.base == "type":
+                continue
+            if not t.known:
+                out.append(f"   ! j2f: type of {jn.lstrip('#')} not inferred, assumed real(dp)")
+                t = REAL.r(t.rank)
+            out.append("   " + decl_line(t, v.fname, alloc=t.rank > 0))
+        out.extend(ctx.lines)
+        out.append("end program main")
+        return out
+
+    # ---- statements
+    def block(self, ctx, node, top=False):
+        stmts = stmts_of(node)
+        real = [s for s in stmts if not is_line(s)]
+        last = real[-1] if real else None
+        for s in stmts:
+            if is_line(s):
+                ctx.line = s["ln"]
+                if ctx.final:
+                    for _, txt in self.comments.take(ctx.file, ctx.lo_line, ctx.line):
+                        for cl in fortran_comment_lines(txt):
+                            ctx.emit(cl)
+                    ctx.lo_line = ctx.line + 1
+                continue
+            self.stmt(ctx, s, is_last=(top and s is last))
+
+    def stmt(self, ctx, s, is_last=False):
+        """Translate one statement; an internal error becomes a TODO mark."""
+        saved_ind, saved_loop, saved_end = ctx.ind, ctx.loop_depth, list(ctx.end_stack)
+        try:
+            self.stmt_(ctx, s, is_last)
+        except RecursionError:
+            raise
+        except Exception as ex:  # keep going: the output is a draft for a person
+            ctx.ind, ctx.loop_depth, ctx.end_stack = saved_ind, saved_loop, saved_end
+            ctx.todo(f"j2f could not translate this ({type(ex).__name__}: {ex}): {ctx.source_line()}")
+            ctx.flush_todos()
+            if self.debug:
+                raise
+
+    def stmt_(self, ctx, s, is_last=False):
+        h = hd(s)
+        if h is None:
+            if is_sym(s, "nothing") or s is None:
+                return
+            if is_sym(s) or is_str(s) or is_int(s) or is_float(s):
+                return   # value statement with no effect
+            ctx.todo("statement " + jstr(s))
+            return
+        if h == "block":
+            self.block(ctx, s)
+        elif h == "=":
+            self.assign(ctx, A(s)[0], A(s)[1])
+        elif h in ("+=", "-=", "*=", "/=", "^=", "÷=", "%=", "|=", "&="):
+            op = h[:-1]
+            rhs = {"h": "call", "a": [{"s": op}, A(s)[0], A(s)[1]]}
+            self.assign(ctx, A(s)[0], rhs)
+        elif h.startswith(".") and h.endswith("="):
+            # broadcast assignment: x .= e, x .+= e
+            op = h[1:-1]
+            lhs = A(s)[0]
+            rhs = A(s)[1] if op == "" else {"h": "call", "a": [{"s": "." + op}, lhs, A(s)[1]]}
+            self.assign(ctx, lhs, rhs, broadcast=True)
+        elif h == "for":
+            self.for_loop(ctx, s)
+        elif h == "while":
+            cn = A(s)[0]
+            if needs_short_circuit(cn):
+                ctx.emit("do")
+                ctx.ind += 1
+                ctx.loop_depth += 1
+                c = self.short_circuit(ctx, cn)
+                ctx.emit(f"if (.not. {c}) exit")
+            else:
+                c = self.cond(ctx, cn)
+                ctx.emit(f"do while ({c})")
+                ctx.ind += 1
+                ctx.loop_depth += 1
+            self.block(ctx, A(s)[1])
+            ctx.loop_depth -= 1
+            ctx.ind -= 1
+            ctx.emit("end do")
+        elif h == "if":
+            self.if_stmt(ctx, s)
+        elif h == "return":
+            self.return_stmt(ctx, A(s)[0] if A(s) else None, is_last)
+        elif h == "break":
+            ctx.emit("exit")
+        elif h == "continue":
+            ctx.emit("cycle")
+        elif h in ("local", "global"):
+            for a in A(s):
+                if is_expr(a, "::"):
+                    t = self.type_of_typenode(A(a)[1], ctx.proc.where if ctx.proc else {})
+                    ctx.var(A(a)[0]["s"], t)
+                elif is_expr(a, "="):
+                    self.stmt(ctx, a)
+                elif is_sym(a):
+                    ctx.var(a["s"])
+                if h == "global":
+                    ctx.todo("global variable " + jstr(a))
+        elif h == "&&" or h == "||":
+            c = self.short_circuit(ctx, A(s)[0])
+            if h == "||":
+                c = f".not. ({c})"
+            ctx.emit(f"if ({c}) then")
+            ctx.ind += 1
+            self.stmt(ctx, A(s)[1])
+            ctx.ind -= 1
+            ctx.emit("end if")
+        elif h == "macrocall":
+            self.macro_stmt(ctx, s)
+        elif h == "call":
+            self.call_stmt(ctx, s)
+        elif h == "let":
+            self.block(ctx, A(s)[1])
+        elif h == "::":
+            t = self.type_of_typenode(A(s)[1], ctx.proc.where if ctx.proc else {})
+            if is_sym(A(s)[0]):
+                ctx.var(A(s)[0]["s"], t)
+        elif h == "const":
+            self.stmt(ctx, A(s)[0])
+        elif h == "try":
+            ctx.todo("try/catch: only the try block is translated")
+            self.block(ctx, A(s)[0])
+        elif h in ("function", "->"):
+            ctx.todo("nested function or closure: " + ctx.source_line())
+        else:
+            ctx.todo(f"unsupported statement ({h}): " + ctx.source_line())
+            ctx.flush_todos()
+
+    def cond(self, ctx, n):
+        if is_expr(n, "block"):
+            rs = real_stmts(n)
+            n = rs[-1] if rs else n
+        e = self.expr(ctx, n)
+        if e.ty.base not in ("logical", "unknown"):
+            ctx.todo(f"condition is not logical: {jstr(n)}")
+        return e.code
+
+    def short_circuit(self, ctx, n):
+        """Evaluate a && b / a || b into a logical temporary, evaluating b only
+        when needed (Fortran .and. and .or. do not short-circuit)."""
+        if is_expr(n, "block"):
+            n = real_stmts(n)[-1]
+        if not is_expr(n, "&&", "||") or not needs_short_circuit(n):
+            return self.cond(ctx, n)
+        t = ctx.tmp(LOG, "cond")
+        left = self.short_circuit(ctx, A(n)[0])
+        ctx.emit(f"{t.fname} = {left}")
+        ctx.emit(f"if ({'' if hd(n) == '&&' else '.not. '}{t.fname}) then")
+        ctx.ind += 1
+        right = self.short_circuit(ctx, A(n)[1])
+        ctx.emit(f"{t.fname} = {right}")
+        ctx.ind -= 1
+        ctx.emit("end if")
+        return t.fname
+
+    def if_stmt(self, ctx, s, kw="if"):
+        a = A(s)
+        if needs_short_circuit(a[0]):
+            if kw != "if":
+                # else if with a short-circuit condition: nest it in the else branch
+                ctx.emit("else")
+                ctx.ind += 1
+                self.if_stmt(ctx, s)
+                ctx.ind -= 1
+                ctx.emit("end if")
+                return
+            c = self.short_circuit(ctx, a[0])
+        else:
+            c = self.cond(ctx, a[0])
+        ctx.emit(f"{kw} ({c}) then")
+        ctx.ind += 1
+        self.block(ctx, a[1])
+        ctx.ind -= 1
+        if len(a) > 2:
+            e = a[2]
+            if is_expr(e, "elseif"):
+                self.if_stmt(ctx, e, kw="else if")
+                return
+            ctx.emit("else")
+            ctx.ind += 1
+            self.block(ctx, e)
+            ctx.ind -= 1
+        ctx.emit("end if")
+
+    def return_stmt(self, ctx, val, is_last):
+        p = ctx.proc
+        if p is None or p.jname == "main":
+            ctx.emit("stop")
+            return
+        if val is None or is_sym(val, "nothing"):
+            if not is_last:
+                ctx.emit("return")
+            return
+        if p.kind == "subroutine" and p.ret_param is not None:
+            if not is_last:
+                ctx.emit("return")
+            return
+        if p.kind == "subroutine" and p.n_out:
+            if not is_expr(val, "tuple") or len(A(val)) != p.n_out:
+                ctx.todo("return value does not match the other returns: " + jstr(val))
+                ctx.emit("return")
+                return
+            items = A(val)
+            vals = []
+            for k, item in enumerate(items):
+                nm = p.out_names[k]
+                if nm is not None and is_sym(item, nm):
+                    continue
+                target = ctx.vars[nm] if nm is not None else ctx.vars[f"#out{k}"]
+                e = self.expr(ctx, item)
+                target.ty = unify(target.ty, e.ty)
+                vals.append((target, e))
+            for target, e in vals:
+                ctx.emit(f"{target.fname} = {convert_to(e, target.ty).code}")
+            if not is_last:
+                ctx.emit("return")
+            return
+        if p.kind == "function":
+            if p.result_jname and is_sym(val, p.result_jname):
+                if not is_last:
+                    ctx.emit("return")
+                return
+            rv = ctx.vars["#res"] if "#res" in ctx.vars else ctx.vars[p.result_jname]
+            if is_expr(val, "if"):
+                # ternary return: expand into an if block
+                self.if_assign(ctx, val, lambda e: (setattr(rv, "ty", unify(rv.ty, e.ty)),
+                                                    f"{rv.fname} = {convert_to(e, rv.ty).code}")[1])
+            else:
+                e = self.expr(ctx, val)
+                rv.ty = unify(rv.ty, e.ty)
+                ctx.emit(f"{rv.fname} = {convert_to(e, rv.ty).code}")
+            if not is_last:
+                ctx.emit("return")
+            return
+        ctx.todo("return value in a subroutine: " + jstr(val))
+        ctx.emit("return")
+
+    def if_assign(self, ctx, n, make, kw="if"):
+        """Emit c ? a : b (possibly nested) as an if block; make(E) gives the assignment."""
+        a = A(n)
+        c = self.cond(ctx, a[0])
+        ctx.emit(f"{kw} ({c}) then")
+        ctx.ind += 1
+        self.emit_value(ctx, a[1], make)
+        ctx.ind -= 1
+        if len(a) > 2:
+            e = a[2]
+            if is_expr(e, "elseif"):
+                self.if_assign(ctx, e, make, kw="else if")
+                return
+            ctx.emit("else")
+            ctx.ind += 1
+            self.emit_value(ctx, e, make)
+            ctx.ind -= 1
+        ctx.emit("end if")
+
+    def emit_value(self, ctx, n, make):
+        rs = real_stmts(n) if is_expr(n, "block") else [n]
+        for s in rs[:-1]:
+            self.stmt(ctx, s)
+        v = rs[-1]
+        if is_expr(v, "if"):
+            self.if_assign(ctx, v, make)
+        elif is_expr(v, "call") and call_name(v) in ("error", "throw"):
+            self.call_stmt(ctx, v)
+        elif is_expr(v, "return"):
+            self.stmt(ctx, v)
+        else:
+            line = make(self.expr(ctx, v))
+            if line:
+                ctx.emit(line)
+
+    def for_loop(self, ctx, s):
+        spec, body = A(s)
+        specs = [x for x in A(spec) if not is_line(x)] if is_expr(spec, "block") else [spec]
+        opened = 0
+        pre = []
+        for sp in specs:
+            if not is_expr(sp, "=", "in"):
+                ctx.todo("unsupported loop: " + ctx.source_line())
+                continue
+            var, it = A(sp)
+            n = self.loop_header(ctx, var, it, pre)
+            opened += n
+        ctx.loop_depth += 1
+        for line in pre:
+            ctx.emit(line)
+        self.block(ctx, body)
+        ctx.loop_depth -= 1
+        for _ in range(opened):
+            ctx.ind -= 1
+            ctx.emit("end do")
+
+    def loop_header(self, ctx, var, it, pre):
+        """Open one or more do loops for 'var in it'; return how many were opened."""
+        if is_expr(var, "tuple") and call_name(it) == "enumerate" and len(A(var)) == 2 \
+                and all(is_sym(v) for v in A(var)):
+            k, x = A(var)
+            arr = self.expr(ctx, A(it)[1])
+            kv = ctx.var(k["s"], INT, role="loop")
+            xv = ctx.var(x["s"], arr.ty.elem())
+            ctx.emit(f"do {kv.fname} = 1, size({arr.code})")
+            ctx.ind += 1
+            pre.append(f"{xv.fname} = {arr.code}({kv.fname})")
+            return 1
+        if is_expr(var, "tuple") and call_name(it) == "zip" and all(is_sym(v) for v in A(var)):
+            arrs = [self.expr(ctx, a) for a in A(it)[1:]]
+            iv = ctx.tmp(INT, "i")
+            ctx.emit(f"do {iv.fname} = 1, size({arrs[0].code})")
+            ctx.ind += 1
+            for v, arr in zip(A(var), arrs):
+                xv = ctx.var(v["s"], arr.ty.elem())
+                pre.append(f"{xv.fname} = {arr.code}({iv.fname})")
+            return 1
+        if not is_sym(var):
+            ctx.todo("unsupported loop variable: " + ctx.source_line())
+            return 0
+        rng = self.range_bounds(ctx, it)
+        if rng is not None:
+            lo, hi, step = rng
+            v = ctx.var(var["s"], INT, role="loop")
+            if v.ty.base != "integer":
+                ctx.todo(f"loop variable {var['s']} is not an integer")
+            ctx.emit(f"do {v.fname} = {lo}, {hi}" + (f", {step}" if step not in (None, "1") else ""))
+            ctx.ind += 1
+            return 1
+        # iterate over the elements of an array
+        arr = self.expr(ctx, it)
+        if arr.ty.rank >= 1 or not arr.ty.known:
+            iv = ctx.tmp(INT, "i")
+            xv = ctx.var(var["s"], arr.ty.elem() if arr.ty.known else UNK)
+            if arr.ty.rank > 1:
+                ctx.todo("loop over the elements of a multidimensional array")
+            if not is_simple_designator(arr.code):
+                ctx.todo("loop over an expression: " + jstr(it))
+            ctx.emit(f"do {iv.fname} = 1, size({arr.code})")
+            ctx.ind += 1
+            pre.append(f"{xv.fname} = {arr.code}({iv.fname})")
+            return 1
+        ctx.todo("unsupported loop: " + ctx.source_line())
+        return 0
+
+    def range_bounds(self, ctx, it):
+        """(lo, hi, step) strings for an integer range expression, else None."""
+        name = call_name(it)
+        if name == ":":
+            a = A(it)[1:]
+            es = [self.expr(ctx, x) for x in a]
+            if any(e.ty.base == "real" for e in es):
+                ctx.todo("loop over a real-valued range")
+            if len(es) == 2:
+                return es[0].code, es[1].code, None
+            return es[0].code, es[2].code, es[1].code
+        if name in ("eachindex", "LinearIndices"):
+            arr = self.expr(ctx, A(it)[1])
+            return "1", f"size({arr.code})", None
+        if name == "axes":
+            arr = self.expr(ctx, A(it)[1])
+            if len(A(it)) > 2:
+                d = self.expr(ctx, A(it)[2])
+                return "1", f"size({arr.code}, {d.code})", None
+            if arr.ty.rank <= 1:
+                return "1", f"size({arr.code})", None
+            return None
+        if name == "OneTo":
+            e = self.expr(ctx, A(it)[1])
+            return "1", e.code, None
+        if name == "nzrange":
+            m = self.expr(ctx, A(it)[1])
+            j = self.expr(ctx, A(it)[2])
+            jc = paren(j, P_ADD + 0.5)
+            return f"{m.code}%colptr({j.code})", f"{m.code}%colptr({jc} + 1) - 1", None
+        if name == "reverse" and len(A(it)) == 2:
+            r = self.range_bounds(ctx, A(it)[1])
+            if r is not None and r[2] is None:
+                return r[1], r[0], "-1"
+        if is_expr(it, "call") and name in ("range",):
+            ctx.todo("range(...) loop")
+        return None
+
+    def assign(self, ctx, lhs, rhs, broadcast=False):
+        if is_expr(lhs, "tuple"):
+            self.tuple_assign(ctx, A(lhs), rhs)
+            return
+        if is_expr(lhs, "::"):
+            t = self.type_of_typenode(A(lhs)[1], ctx.proc.where if ctx.proc else {})
+            if is_sym(A(lhs)[0]):
+                ctx.var(A(lhs)[0]["s"], t)
+            lhs = A(lhs)[0]
+        if is_function_lhs(lhs):
+            ctx.todo("local function definition: " + ctx.source_line())
+            return
+        if is_expr(rhs, "=") and is_sym(lhs):
+            # chained assignment a = b = e
+            self.assign(ctx, A(rhs)[0], A(rhs)[1])
+            rhs = A(rhs)[0]
+        # allocation forms
+        if is_sym(lhs) or is_expr(lhs, "."):
+            if self.alloc_assign(ctx, lhs, rhs):
+                return
+        if is_expr(rhs, "if") and not broadcast:
+            target = self.lhs(ctx, lhs, None)
+            if target is not None:
+                def make(e, target=target, lhs=lhs):
+                    t = self.lhs(ctx, lhs, e.ty)
+                    code = convert_to(e, t.ty).code
+                    return None if code == t.code else f"{t.code} = {code}"
+                self.if_assign(ctx, rhs, make)
+                return
+        # call to a user subroutine whose value is a returned argument
+        cn = call_name(rhs)
+        if cn is not None and cn in self.procs:
+            pos, kw = split_call_args(rhs)
+            m = self.resolve(cn, [self.expr(ctx, a).ty for a in pos], len(kw))
+            if m is not None and m.kind == "subroutine" and m.ret_param is not None:
+                self.call_stmt(ctx, rhs)
+                if m.ret_param < len(pos):
+                    src = self.expr(ctx, pos[m.ret_param])
+                    t = self.lhs(ctx, lhs, src.ty)
+                    if t.code != src.code:
+                        ctx.emit(f"{t.code} = {src.code}")
+                return
+            if m is not None and m.kind == "subroutine" and m.n_out:
+                ctx.todo(f"{cn} returns {m.n_out} values but its result is assigned to one variable")
+        e = self.expr(ctx, rhs)
+        t = self.lhs(ctx, lhs, e.ty, broadcast=broadcast)
+        if t is None:
+            return
+        if not broadcast and is_sym(lhs) and e.ty.rank > 0 and (
+                is_sym(rhs) or call_name(rhs) in ("view", "reshape", "vec", "transpose")
+                or (is_expr(rhs, "macrocall") and (qname(A(rhs)[0]) or "") in ("@view", "@views"))):
+            ctx.todo(f"in Julia {jstr(lhs)} shares memory with {jstr(rhs)} (an alias); "
+                     f"this assignment copies, so later changes to one do not reach the other")
+        code = convert_to(e, t.ty).code
+        ctx.emit(f"{t.code} = {code}")
+
+    def lhs(self, ctx, n, ty, broadcast=False):
+        if is_sym(n):
+            v = ctx.var(n["s"], ty if (ty is not None and not broadcast) else None)
+            if broadcast and not v.ty.known and ty is not None:
+                v.ty = ty
+            return E(v.fname, v.ty)
+        if is_expr(n, "ref", "."):
+            if is_expr(n, ".") and not field_access(n):
+                ctx.todo("unsupported assignment target " + jstr(n))
+                return E(jstr(n), UNK)
+            e = self.expr(ctx, n)
+            if is_expr(n, ".") and not e.ty.known and ty is not None:
+                pass
+            return e
+        ctx.todo("unsupported assignment target " + jstr(n))
+        return None
+
+    def tuple_assign(self, ctx, targets, rhs):
+        cn = call_name(rhs)
+        # m, n = size(A)
+        if cn == "size" and len(A(rhs)) == 2:
+            arr = self.expr(ctx, A(rhs)[1])
+            for k, t in enumerate(targets, 1):
+                if is_sym(t, "_"):
+                    continue
+                tv = self.lhs(ctx, t, INT)
+                if arr.ty.dname == "sparse_csc":
+                    ctx.emit(f"{tv.code} = {arr.code}%{'mn'[k - 1]}")
+                else:
+                    ctx.emit(f"{tv.code} = size({arr.code}, {k})")
+            return
+        if cn == "divrem":
+            a, b = (self.expr(ctx, x) for x in A(rhs)[1:3])
+            q = self.lhs(ctx, targets[0], INT)
+            r = self.lhs(ctx, targets[1], INT)
+            ctx.emit(f"{q.code} = {paren(a, P_MUL)} / {paren(b, P_MUL + 0.5)}")
+            ctx.emit(f"{r.code} = mod({a.code}, {b.code})")
+            return
+        if cn in ("findmax", "findmin"):
+            arr = self.expr(ctx, A(rhs)[1])
+            f = "max" if cn == "findmax" else "min"
+            v = self.lhs(ctx, targets[0], arr.ty.elem())
+            i = self.lhs(ctx, targets[1], INT)
+            ctx.emit(f"{v.code} = {f}val({arr.code})")
+            ctx.emit(f"{i.code} = {f}loc({arr.code}, 1)")
+            return
+        if cn == "extrema":
+            arr = self.expr(ctx, A(rhs)[1])
+            lo = self.lhs(ctx, targets[0], arr.ty.elem())
+            hi = self.lhs(ctx, targets[1], arr.ty.elem())
+            ctx.emit(f"{lo.code} = minval({arr.code})")
+            ctx.emit(f"{hi.code} = maxval({arr.code})")
+            return
+        if cn is not None and cn in self.procs:
+            pos, kw = split_call_args(rhs)
+            arg_es = [self.expr(ctx, a) for a in pos]
+            m = self.resolve(cn, [e.ty for e in arg_es], len(kw))
+            if m is not None and m.n_out == len(targets):
+                outs = []
+                for k, t in enumerate(targets):
+                    oty = m.out_tys[k] if k < len(m.out_tys) else None
+                    if is_sym(t, "_"):
+                        tv = ctx.tmp(oty or UNK, "discard")
+                        outs.append(tv.fname)
+                    else:
+                        outs.append(self.lhs(ctx, t, oty).code)
+                args = self.call_args(ctx, m, pos, kw, arg_es)
+                ctx.emit(wrap_call(f"call {m.fname}", args + outs))
+                return
+            ctx.todo(f"{cn} does not return {len(targets)} values")
+        if is_expr(rhs, "tuple") and len(A(rhs)) == len(targets):
+            es = [self.expr(ctx, x) for x in A(rhs)]
+            lhs_names = {t["s"] for t in targets if is_sym(t)}
+            used = any(is_sym(x) and x["s"] in lhs_names for r in A(rhs) for x in walk(r))
+            if used:
+                tmps = []
+                for e in es:
+                    tv = ctx.tmp(e.ty, "tmp")
+                    ctx.emit(f"{tv.fname} = {e.code}")
+                    tmps.append(E(tv.fname, e.ty))
+                es = tmps
+            for t, e in zip(targets, es):
+                tv = self.lhs(ctx, t, e.ty)
+                ctx.emit(f"{tv.code} = {convert_to(e, tv.ty).code}")
+            return
+        ctx.todo("unsupported multiple assignment: " + ctx.source_line())
+        e = self.expr(ctx, rhs)
+        ctx.emit(f"! {', '.join(jstr(t) for t in targets)} = {e.code}")
+
+    # ---- allocation
+    def alloc_assign(self, ctx, lhs, rhs):
+        """Translate x = zeros(n) and friends into allocate statements."""
+        if not is_expr(rhs, "call"):
+            return False
+        fn = A(rhs)[0]
+        name = call_name(rhs)
+        pos, kw = split_call_args(rhs)
+        where = ctx.proc.where if ctx.proc else {}
+        elem, dims, source, mold = None, None, None, None
+        if is_expr(fn, "curly") and qname(A(fn)[0]) in (VEC_NAMES | MAT_NAMES | ARR_NAMES):
+            base = qname(A(fn)[0])
+            targs = A(fn)[1:]
+            elem = (self.type_of_typenode(targs[0], where) if targs else REAL) or REAL
+            if pos and is_sym(pos[0], "undef"):
+                dims = pos[1:]
+            elif not pos:
+                dims = [{"i": "0"}]
+            else:
+                return False
+        elif name in ("zeros", "ones", "falses", "trues"):
+            elem = LOG if name in ("falses", "trues") else REAL
+            dims = pos
+            if pos and self.is_type_node(pos[0], where):
+                elem = self.type_of_typenode(pos[0], where) or REAL
+                dims = pos[1:]
+            source = {"zeros": "0", "ones": "1", "falses": ".false.", "trues": ".true."}[name]
+        elif name == "fill" and len(pos) >= 2:
+            v = self.expr(ctx, pos[0])
+            elem = v.ty.elem() if v.ty.known else REAL
+            dims = pos[1:]
+            source = v.code
+        elif name == "similar" and pos:
+            arr = self.expr(ctx, pos[0])
+            rest = pos[1:]
+            elem = arr.ty.elem() if arr.ty.known else REAL
+            if rest and self.is_type_node(rest[0], where):
+                elem = self.type_of_typenode(rest[0], where) or REAL
+                rest = rest[1:]
+            if rest:
+                dims = rest
+            else:
+                mold = arr
+        elif name == "spzeros":
+            ctx.todo("spzeros: build a sparse_csc value")
+            return False
+        else:
+            return False
+        if mold is None:
+            dims = self.dims_list(ctx, dims)
+            if dims is None:
+                return False
+            rank = len(dims)
+        else:
+            rank = mold.ty.rank
+        target = self.lhs(ctx, lhs, elem.r(rank))
+        if target is None:
+            return False
+        if is_sym(lhs):
+            ctx.vars[lhs["s"]].alloc = True
+        if ctx.loop_depth > 0 or (is_sym(lhs) and ctx.vars[lhs["s"]].role == "param"):
+            ctx.emit(f"if (allocated({target.code})) deallocate({target.code})")
+        if mold is not None:
+            ctx.emit(f"allocate({target.code}, mold={mold.code})")
+            return True
+        shape = ", ".join(dims)
+        if source is not None:
+            if elem.base == "real" and re.fullmatch(r"-?\d+", source):
+                source += ".0_dp"
+            elif elem.base == "real" and source in self.int_like_codes():
+                source = f"real({source}, dp)"
+            ctx.emit(f"allocate({target.code}({shape}), source={source})")
+        else:
+            ctx.emit(f"allocate({target.code}({shape}))")
+        return True
+
+    def int_like_codes(self):
+        return set()
+
+    def is_type_node(self, n, where):
+        if is_sym(n):
+            s = n["s"]
+            return s in where or s in FLOAT_NAMES or s in INT_NAMES or s in ("Bool", "ComplexF64")
+        return is_expr(n, "curly")
+
+    def dims_list(self, ctx, dims):
+        if len(dims) == 1:
+            d = dims[0]
+            if is_expr(d, "tuple"):
+                dims = A(d)
+            elif call_name(d) == "size" and len(A(d)) == 2:
+                arr = self.expr(ctx, A(d)[1])
+                if arr.ty.rank >= 1:
+                    return [f"size({arr.code}, {k})" for k in range(1, arr.ty.rank + 1)]
+                return None
+        out = []
+        for d in dims:
+            e = self.expr(ctx, d)
+            if e.ty.rank != 0:
+                return None
+            out.append(e.code)
+        return out
+
+    # ---- calls as statements
+    def call_stmt(self, ctx, s):
+        name = call_name(s)
+        pos, kw = split_call_args(s)
+        if name in ("println", "print"):
+            self.print_stmt(ctx, pos, newline=(name == "println"))
+            return
+        if name in ("error", "throw"):
+            if name == "error" and len(pos) == 1 and is_str(pos[0]):
+                ctx.emit(f"error stop {fstring(pos[0])}")
+            elif name == "error":
+                self.print_stmt(ctx, pos, newline=True)
+                ctx.emit("error stop")
+            else:
+                ctx.emit(f"error stop {fstring(jstr(pos[0]) if pos else 'error')}")
+            return
+        if name in ("fill!",) and len(pos) == 2:
+            a, v = self.expr(ctx, pos[0]), self.expr(ctx, pos[1])
+            ctx.emit(f"{a.code} = {convert_to(v, a.ty.elem()).code}")
+            return
+        if name in ("copyto!", "copy!") and len(pos) == 2:
+            a, b = self.expr(ctx, pos[0]), self.expr(ctx, pos[1])
+            ctx.emit(f"{a.code} = {b.code}")
+            return
+        if name == "push!" and len(pos) >= 2:
+            a = self.expr(ctx, pos[0])
+            vals = [convert_to(self.expr(ctx, x), a.ty.elem()).code for x in pos[1:]]
+            ctx.emit(f"{a.code} = [{a.code}, {', '.join(vals)}]")
+            return
+        if name == "append!" and len(pos) == 2:
+            a, b = self.expr(ctx, pos[0]), self.expr(ctx, pos[1])
+            ctx.emit(f"{a.code} = [{a.code}, {b.code}]")
+            return
+        if name == "mul!" and len(pos) == 3:
+            y = self.expr(ctx, pos[0])
+            r = self.expr(ctx, {"h": "call", "a": [{"s": "*"}, pos[1], pos[2]]})
+            ctx.emit(f"{y.code} = {r.code}")
+            return
+        if name == "rmul!" and len(pos) == 2:
+            x, a = self.expr(ctx, pos[0]), self.expr(ctx, pos[1])
+            ctx.emit(f"{x.code} = {x.code} * {paren(a, P_MUL + 0.5)}")
+            return
+        if name == "lmul!" and len(pos) == 2:
+            a, x = self.expr(ctx, pos[0]), self.expr(ctx, pos[1])
+            ctx.emit(f"{x.code} = {paren(a, P_MUL)} * {x.code}")
+            return
+        if name == "reverse!" and len(pos) == 1:
+            x = self.expr(ctx, pos[0])
+            ctx.emit(f"{x.code} = {x.code}(size({x.code}):1:-1)")
+            return
+        if name in ("show", "display") and pos:
+            self.print_stmt(ctx, pos[-1:], newline=True)
+            return
+        if name == "flush":
+            return
+        if name in self.procs:
+            arg_es = [self.expr(ctx, a) for a in pos]
+            m = self.resolve(name, [e.ty for e in arg_es], len(kw))
+            args = self.call_args(ctx, m, pos, kw, arg_es)
+            if m.kind == "subroutine":
+                if m.n_out:
+                    outs = []
+                    for k in range(m.n_out):
+                        oty = m.out_tys[k] if k < len(m.out_tys) else UNK
+                        outs.append(ctx.tmp(oty, "discard").fname)
+                    args = args + outs
+                ctx.emit(wrap_call(f"call {m.fname}", args))
+            else:
+                rt = m.ret_ty if m.ret_ty.known else REAL
+                d = ctx.tmp(rt, "discard")
+                ctx.emit(wrap_call(f"{d.fname} = {m.fname}", args, paren_args=True))
+            return
+        if name in self.structs:
+            return
+        e = self.expr(ctx, s)
+        ctx.todo(f"call {name} used as a statement")
+        ctx.emit(f"! {e.code}")
+
+    def call_args(self, ctx, m, pos, kw, arg_es=None):
+        if arg_es is None:
+            arg_es = [self.expr(ctx, a) for a in pos]
+        out = []
+        prms = [p for p in m.params if not p.keyword] if m else []
+        for k, e in enumerate(arg_es):
+            if k < len(prms):
+                prm = prms[k]
+                if prm.callsite is None or not prm.callsite.known:
+                    prm.callsite = e.ty
+                else:
+                    prm.callsite = unify(prm.callsite, e.ty)
+                if prm.ty is not None and prm.ty.known and prm.declared:
+                    e = convert_to(e, prm.ty)
+                if prm.default is not None:
+                    nm = translit(prm.jname)
+                    if nm.lower() in FORTRAN_AVOID:
+                        nm += "_"
+            out.append(e.code)
+        kwp = {p.jname: p for p in m.params if p.keyword} if m else {}
+        for name, val in kw:
+            e = self.expr(ctx, val)
+            prm = kwp.get(name)
+            if prm is not None:
+                if prm.callsite is None or not prm.callsite.known:
+                    prm.callsite = e.ty
+                if prm.ty is not None and prm.ty.known:
+                    e = convert_to(e, prm.ty)
+            elif m is not None:
+                ctx.todo(f"unknown keyword argument {name} for {m.jname}")
+            nm = translit(name)
+            if nm.lower() in FORTRAN_AVOID:
+                nm += "_"
+            out.append(f"{nm}={e.code}")
+        return out
+
+    def print_stmt(self, ctx, items, newline=True):
+        if items and is_sym(items[0], "stdout"):
+            items = items[1:]
+        if items and is_sym(items[0], "stderr"):
+            items = items[1:]
+        parts = []
+        any_array = False
+        for it in items:
+            if is_expr(it, "string"):
+                for x in A(it):
+                    parts.append(x if is_str(x) else self.expr(ctx, x))
+            else:
+                parts.append(it if is_str(it) else self.expr(ctx, it))
+        codes = []
+        for p in parts:
+            if isinstance(p, str):
+                codes.append(fstring(p))
+            else:
+                if p.ty.rank > 0:
+                    any_array = True
+                codes.append(p.code)
+        if not codes:
+            ctx.emit('print "(a)", ""' if newline else "")
+            return
+        fmt = '"(*(g0,1x))"' if any_array else '"(*(g0))"'
+        if newline:
+            ctx.emit(wrap_call(f"print {fmt},", codes, paren_args=False))
+        else:
+            ctx.emit(wrap_call(f'write(*, {fmt}, advance="no")', codes, paren_args=False))
+
+    def macro_stmt(self, ctx, s):
+        m = qname(A(s)[0]) or ""
+        rest = [a for a in A(s)[1:] if not is_line(a)]
+        if m in STRIP_MACROS:
+            if rest:
+                self.stmt(ctx, rest[-1])
+            return
+        if m == "@assert":
+            c = self.cond(ctx, rest[0])
+            msg = rest[1] if len(rest) > 1 and is_str(rest[1]) else "assertion failed: " + jstr(rest[0])
+            ctx.emit(f"if (.not. ({c})) error stop {fstring(msg)}")
+            return
+        if m in ("@printf", "Printf.@printf"):
+            self.printf(ctx, rest)
+            return
+        if m in ("@warn", "@info", "@error"):
+            self.print_stmt(ctx, [r for r in rest if not is_expr(r, "=")][:1] or [m], newline=True)
+            return
+        if m in ("@debug", "@timeit_debug"):
+            return
+        if m in ("@show",):
+            for r in rest:
+                e = self.expr(ctx, r)
+                ctx.emit(f'print "(*(g0,1x))", "{jstr(r)} =", {e.code}')
+            return
+        ctx.todo(f"macro {m}: " + ctx.source_line())
+        ctx.flush_todos()
+
+    def printf(self, ctx, rest):
+        if not rest or not is_str(rest[0]):
+            ctx.todo("@printf with a non-literal format")
+            return
+        fmt = rest[0]
+        es = [self.expr(ctx, r) for r in rest[1:]]
+        newline = fmt.endswith("\n")
+        if newline:
+            fmt = fmt[:-1]
+        pieces = []
+        pos = 0
+        for mt in re.finditer(r"%([-+ 0#]*)(\d*)(?:\.(\d+))?([difeEgGsc%])", fmt):
+            if mt.start() > pos:
+                pieces.append(("lit", fmt[pos:mt.start()]))
+            flags, w, prec, conv = mt.groups()
+            pos = mt.end()
+            if conv == "%":
+                pieces.append(("lit", "%"))
+                continue
+            w = w or "0"
+            if conv in "di":
+                pieces.append(("fmt", f"i{w}"))
+            elif conv == "f":
+                pieces.append(("fmt", f"f{w}.{prec or 6}"))
+            elif conv in "eE":
+                ww = w if w != "0" else str(int(prec or 6) + 8)
+                pieces.append(("fmt", f"es{ww}.{prec or 6}"))
+            elif conv in "gG":
+                pieces.append(("fmt", f"g0" if not prec else f"g{max(int(w), int(prec) + 8)}.{prec}"))
+            else:
+                pieces.append(("fmt", "a" if w == "0" else f"a{w}"))
+        if pos < len(fmt):
+            pieces.append(("lit", fmt[pos:]))
+        fparts = []
+        for kind, v in pieces:
+            if kind == "lit":
+                if "\n" in v:
+                    ctx.todo("@printf with an embedded newline")
+                fparts.append("'" + v.replace("'", "''").replace('"', '""') + "'")
+            else:
+                fparts.append(v)
+        f = '"(' + ",".join(fparts) + ')"'
+        codes = [e.code for e in es]
+        if newline:
+            ctx.emit(wrap_call(f"write(*, {f})", codes, paren_args=False))
+        else:
+            ctx.emit(wrap_call(f'write(*, {f}, advance="no")', codes, paren_args=False))
+
+    # ---- expressions
+    def expr(self, ctx, n):
+        if isinstance(n, bool):
+            return E(".true." if n else ".false.", LOG)
+        if n is None:
+            ctx.todo("nothing used as a value")
+            return E("nothing", NONE)
+        if is_int(n):
+            s = n["i"]
+            if abs(int(s)) > 2 ** 31 - 1:
+                return E(s + "_int64", INT)
+            return E(s, INT, P_UNARY if s.startswith("-") else P_ATOM)
+        if is_float(n):
+            s = n.get("f") or n.get("f32")
+            fr = fmt_real(s)
+            if fr is None:
+                return self.special_const(ctx, s.lstrip("-"), neg=s.startswith("-"))
+            return E(fr, REAL, P_UNARY if fr.startswith("-") else P_ATOM)
+        if is_str(n):
+            return E(fstring(n), STR)
+        if isinstance(n, dict) and "c" in n:
+            return E(fstring(n["c"]), STR)
+        if isinstance(n, dict) and "q" in n:
+            ctx.todo(f"symbol :{jstr(n['q'])}")
+            return E(fstring(jstr(n["q"])), STR)
+        if is_sym(n):
+            return self.symbol(ctx, n["s"])
+        if not is_expr(n):
+            ctx.todo("unsupported value " + json.dumps(n)[:60])
+            return E("j2f_todo", UNK)
+        h = hd(n)
+        if h == "call":
+            return self.call(ctx, n)
+        if h == ".":
+            if field_access(n):
+                return self.field(ctx, n)
+            return self.broadcast_call(ctx, n)
+        if h == "ref":
+            return self.index(ctx, n)
+        if h == "vect":
+            return self.array_lit(ctx, A(n))
+        if h in ("vcat", "hcat", "typed_vcat", "typed_hcat"):
+            return self.matrix_lit(ctx, n)
+        if h in ("comprehension", "generator"):
+            return self.comprehension(ctx, n)
+        if h in ("&&", "||"):
+            a, b = self.expr(ctx, A(n)[0]), self.expr(ctx, A(n)[1])
+            op, p = (".and.", P_AND) if h == "&&" else (".or.", P_OR)
+            # parenthesize .and. inside .or. for readability
+            lp = P_AND + 0.5 if h == "||" else p
+            return E(f"{paren(a, lp)} {op} {paren(b, p + 0.5 if h == '&&' else lp)}", LOG, p)
+        if h == "comparison":
+            a = A(n)
+            parts = []
+            for k in range(0, len(a) - 2, 2):
+                parts.append(self.binop(ctx, a[k + 1]["s"], a[k], a[k + 2]))
+            if len(parts) == 1:
+                return parts[0]
+            return E(" .and. ".join(paren(p, P_AND + 0.5) for p in parts), LOG, P_AND)
+        if h == "if":
+            return self.ternary(ctx, n)
+        if h == "block":
+            rs = real_stmts(n)
+            if len(rs) == 1:
+                return self.expr(ctx, rs[0])
+        if h == "'":
+            e = self.expr(ctx, A(n)[0])
+            if e.ty.rank == 2:
+                return E(f"transpose({e.code})", e.ty)
+            if e.ty.rank == 0:
+                return e if e.ty.base != "complex" else E(f"conjg({e.code})", e.ty)
+            return E(e.code, e.ty)   # adjoint of a vector: handled by * as a row
+        if h == "::":
+            return self.expr(ctx, A(n)[0])
+        if h == "macrocall":
+            m = qname(A(n)[0]) or ""
+            rest = [a for a in A(n)[1:] if not is_line(a)]
+            if m in STRIP_MACROS and rest:
+                return self.expr(ctx, rest[-1])
+            ctx.todo(f"macro {m} in an expression")
+            return E(f"j2f_todo_macro", UNK)
+        if h == "string":
+            parts = []
+            for x in A(n):
+                if is_str(x):
+                    parts.append(fstring(x))
+                else:
+                    e = self.expr(ctx, x)
+                    ctx.todo("string interpolation of a non-string outside print")
+                    parts.append(e.code)
+            return E(" // ".join(parts), STR, P_CAT)
+        if h == "tuple":
+            ctx.todo("tuple value " + jstr(n))
+            es = [self.expr(ctx, x) for x in A(n)]
+            return E("[" + ", ".join(e.code for e in es) + "]", es[0].ty.r(1) if es else UNK)
+        if h == "curly":
+            return E(jstr(n), Ty("type"))
+        if h == "=":
+            ctx.todo("assignment used as a value")
+            return self.expr(ctx, A(n)[1])
+        ctx.todo(f"unsupported expression ({h}): {jstr(n)}")
+        return E(f"j2f_todo_{h}", UNK)
+
+    def special_const(self, ctx, s, neg=False):
+        sign = "-" if neg else ""
+        if s in ("Inf", "Inf64", "Inf32"):
+            self.uses_ieee = True
+            return E(f"ieee_value(0.0_dp, ieee_{'negative' if neg else 'positive'}_inf)", REAL)
+        if s in ("NaN", "NaN64", "NaN32"):
+            self.uses_ieee = True
+            return E("ieee_value(0.0_dp, ieee_quiet_nan)", REAL)
+        return E(sign + s, REAL)
+
+    def symbol(self, ctx, s):
+        if s in ctx.vars:
+            v = ctx.vars[s]
+            return E(v.fname, v.ty)
+        if ctx.end_stack and s == "end":
+            arr, dim, rank = ctx.end_stack[-1]
+            return E(f"size({arr})" if rank <= 1 else f"size({arr}, {dim})", INT)
+        if s in ("Inf", "Inf64", "NaN", "NaN64", "Inf32", "NaN32"):
+            return self.special_const(ctx, s)
+        if s in ("pi", "π"):
+            self.uses_pi = True
+            return E("pi", REAL)
+        if s == "ℯ":
+            return E("exp(1.0_dp)", REAL)
+        if s == "true":
+            return E(".true.", LOG)
+        if s == "false":
+            return E(".false.", LOG)
+        if s == "nothing":
+            ctx.todo("nothing used as a value")
+            return E("nothing", NONE)
+        if s in self.consts:
+            c = self.consts[s]
+            return E(c[0], getattr(self, "const_tys", {}).get(s, UNK))
+        if ctx.proc is not None and s in ctx.proc.where:
+            return E(s, Ty("type"))
+        if s in self.procs:
+            return E(self.procs[s][0].fname, Ty("function"))
+        if s in FLOAT_NAMES or s in INT_NAMES or s in self.structs:
+            return E(s, Ty("type"))
+        if ctx.proc is not None and s in ctx.proc.local_tys:
+            v = ctx.var(s)
+            return E(v.fname, v.ty)
+        # first use of a variable not yet assigned (e.g. assigned later in a loop)
+        v = ctx.var(s)
+        return E(v.fname, v.ty)
+
+    def field(self, ctx, n):
+        base = self.expr(ctx, A(n)[0])
+        f = A(n)[1]["q"]["s"]
+        if base.ty.base == "derived":
+            if base.ty.dname == "sparse_csc":
+                tys = {"m": INT, "n": INT, "colptr": INT.r(1), "rowval": INT.r(1), "nzval": REAL.r(1)}
+                return E(f"{base.code}%{f}", tys.get(f, UNK))
+            st = next((s for s in self.structs.values() if s.fname == base.ty.dname), None)
+            if st is not None:
+                if f in st.ftys:
+                    return E(f"{base.code}%{st.fnames[f]}", st.ftys[f])
+                ctx.todo(f"{st.jname} has no field {f}")
+        elif base.ty.known:
+            ctx.todo(f"field {f} of a non-struct value {jstr(A(n)[0])}")
+        return E(f"{base.code}%{translit(f)}", UNK)
+
+    def index(self, ctx, n):
+        a = A(n)
+        base = self.expr(ctx, a[0])
+        idx = a[1:]
+        if not idx:
+            return base   # x[] dereferences a Ref
+        rank = base.ty.rank
+        if base.ty.base == "derived" and base.ty.dname == "sparse_csc":
+            ctx.todo("indexing a sparse matrix")
+        if base.ty.known and rank == 0 and base.ty.base != "character":
+            ctx.todo(f"indexing a scalar {jstr(a[0])}")
+        if not is_simple_designator(base.code):
+            ctx.todo(f"indexing an expression {jstr(a[0])}")
+        if rank > 1 and len(idx) == 1:
+            ctx.todo(f"linear indexing into a rank-{rank} array")
+        out = []
+        res_rank = 0
+        mask = None
+        for k, ix in enumerate(idx, 1):
+            ctx.end_stack.append((base.code, k, rank if len(idx) > 1 else 1))
+            try:
+                if is_sym(ix, ":"):
+                    out.append(":")
+                    res_rank += 1
+                elif call_name(ix) == ":":
+                    parts = [self.expr(ctx, x) for x in A(ix)[1:]]
+                    if len(parts) == 2:
+                        out.append(f"{parts[0].code}:{parts[1].code}")
+                    else:
+                        out.append(f"{parts[0].code}:{parts[2].code}:{parts[1].code}")
+                    res_rank += 1
+                else:
+                    e = self.expr(ctx, ix)
+                    if e.ty.base == "logical" and e.ty.rank == 1:
+                        mask = e
+                        out.append(":")
+                        res_rank += 1
+                    else:
+                        if e.ty.rank >= 1:
+                            res_rank += 1
+                        out.append(e.code)
+            finally:
+                ctx.end_stack.pop()
+        ty = base.ty.elem().r(res_rank) if base.ty.known else UNK.r(res_rank)
+        if base.ty.base == "character":
+            ty = STR
+            if len(out) == 1 and ":" not in out[0]:
+                return E(f"{base.code}({out[0]}:{out[0]})", STR)
+        code = f"{base.code}({', '.join(out)})"
+        if mask is not None:
+            if len(idx) > 1:
+                ctx.todo("logical mask with several indices")
+            return E(f"pack({base.code}, {mask.code})", ty)
+        return E(code, ty)
+
+    def array_lit(self, ctx, items):
+        es = [self.expr(ctx, x) for x in items]
+        if not es:
+            return E("[real(dp) ::]", REAL.r(1))
+        t = UNK
+        for e in es:
+            t = unify(t, e.ty.elem())
+        codes = [convert_to(e, t).code for e in es]
+        rank = 1
+        if all(e.ty.rank == 1 for e in es):
+            ctx.todo("vector of vectors")
+        return E(wrap_list(codes), t.r(rank))
+
+    def matrix_lit(self, ctx, n):
+        h, a = hd(n), A(n)
+        if h.startswith("typed_"):
+            a = a[1:]
+        rows = []
+        if h.endswith("vcat"):
+            if all(is_expr(r, "row") for r in a):
+                rows = [[self.expr(ctx, x) for x in A(r)] for r in a]
+            else:
+                es = [self.expr(ctx, x) for x in a]
+                if all(e.ty.rank <= 1 for e in es):
+                    t = UNK
+                    for e in es:
+                        t = unify(t, e.ty.elem())
+                    return E("[" + ", ".join(convert_to(e, t).code for e in es) + "]", t.r(1))
+                ctx.todo("vertical concatenation of matrices")
+                return E("j2f_todo_vcat", UNK)
+        else:
+            rows = [[self.expr(ctx, x) for x in a]]
+        if any(e.ty.rank > 0 for r in rows for e in r):
+            ctx.todo("block matrix literal")
+            return E("j2f_todo_hvcat", UNK)
+        nr, nc = len(rows), len(rows[0])
+        if any(len(r) != nc for r in rows):
+            ctx.todo("ragged matrix literal")
+        t = UNK
+        for r in rows:
+            for e in r:
+                t = unify(t, e.ty)
+        cols = [convert_to(rows[i][j], t).code for j in range(nc) for i in range(nr)]
+        return E(f"reshape([{', '.join(cols)}], [{nr}, {nc}])", t.r(2))
+
+    def comprehension(self, ctx, n):
+        g = A(n)[0] if hd(n) == "comprehension" else n
+        if is_expr(g, "flatten"):
+            ctx.todo("nested generator")
+            return E("j2f_todo_generator", UNK)
+        body, specs = A(g)[0], A(g)[1:]
+        filt = None
+        if len(specs) == 1 and is_expr(specs[0], "filter"):
+            filt = A(specs[0])[0]
+            specs = A(specs[0])[1:]
+        if len(specs) != 1:
+            ctx.todo("comprehension with several iterators (a matrix in Julia)")
+        sp = specs[0]
+        var, it = A(sp)
+        if not is_sym(var):
+            ctx.todo("comprehension with a destructured variable")
+            return E("j2f_todo_generator", UNK)
+        rng = self.range_bounds(ctx, it)
+        v = ctx.var(var["s"], INT, role="loop")
+        if rng is None:
+            arr = self.expr(ctx, it)
+            iv = ctx.tmp(INT, "i")
+            if not is_simple_designator(arr.code):
+                ctx.todo("comprehension over an expression")
+            # x in arr  ->  arr(i) for i = 1, size(arr): substitute after generating
+            e = self.expr(ctx, body)
+            v.ty = arr.ty.elem()
+            e = self.expr(ctx, body)
+            code = re.sub(rf"\b{re.escape(v.fname)}\b", f"{arr.code}({iv.fname})", e.code)
+            if filt is not None:
+                fe = self.expr(ctx, filt)
+                fcode = re.sub(rf"\b{re.escape(v.fname)}\b", f"{arr.code}({iv.fname})", fe.code)
+                return E(f"pack([({code}, {iv.fname} = 1, size({arr.code}))], "
+                         f"[({fcode}, {iv.fname} = 1, size({arr.code}))])", e.ty.r(1))
+            return E(f"[({code}, {iv.fname} = 1, size({arr.code}))]", e.ty.r(1))
+        lo, hi, step = rng
+        e = self.expr(ctx, body)
+        tail = f"{v.fname} = {lo}, {hi}" + (f", {step}" if step else "")
+        if filt is not None:
+            fe = self.expr(ctx, filt)
+            return E(f"pack([({e.code}, {tail})], [({fe.code}, {tail})])", e.ty.r(1))
+        return E(f"[({e.code}, {tail})]", e.ty.r(1))
+
+    def ternary(self, ctx, n):
+        a = A(n)
+        c = self.expr(ctx, a[0] if not is_expr(a[0], "block") else real_stmts(a[0])[-1])
+        x = self.expr(ctx, a[1])
+        y = self.expr(ctx, a[2]) if len(a) > 2 else E("0", INT)
+        t = unify(x.ty, y.ty)
+        ctx.todo("c ? a : b translated with merge(), which evaluates both branches") \
+            if (has_call(a[1]) or has_call(a[2] if len(a) > 2 else None)) else None
+        return E(f"merge({convert_to(x, t).code}, {convert_to(y, t).code}, {c.code})", t)
+
+    # ---- calls in expressions
+    def broadcast_call(self, ctx, n):
+        f = A(n)[0]
+        targs = A(A(n)[1]) if is_expr(A(n)[1], "tuple") else [A(n)[1]]
+        call = {"h": "call", "a": [f] + targs}
+        name = qname(f)
+        if name in self.procs:
+            for m in self.procs[name]:
+                if m.kind == "function" and all(p.ty is None or p.ty.rank == 0 for p in m.params):
+                    m.elemental = True
+        e = self.call(ctx, call)
+        rank = max([self.expr(ctx, a).ty.rank for a in targs] + [0])
+        return E(e.code, e.ty.r(max(rank, e.ty.rank)), e.prec)
+
+    def call(self, ctx, n):
+        fn = A(n)[0]
+        name = qname(fn)
+        pos, kw = split_call_args(n)
+        if is_expr(fn, "curly"):
+            # Vector{Float64}(undef, n) etc. used as a value
+            base = qname(A(fn)[0])
+            if base in VEC_NAMES | MAT_NAMES | ARR_NAMES and pos and is_sym(pos[0], "undef"):
+                where = ctx.proc.where if ctx.proc else {}
+                el = self.type_of_typenode(A(fn)[1], where) if len(A(fn)) > 1 else REAL
+                return self.filled(ctx, el or REAL, pos[1:], "0")
+            if base in self.structs:
+                name = base
+            elif base == "Ref":
+                return self.expr(ctx, pos[0]) if pos else E("j2f_todo_ref", UNK)
+            else:
+                ctx.todo(f"parametric constructor {jstr(fn)}")
+                return E("j2f_todo_ctor", UNK)
+        if name is None:
+            ctx.todo("call of a computed function " + jstr(fn))
+            return E("j2f_todo_call", UNK)
+        if name in OPS or (name.startswith(".") and name[1:] in OPS):
+            op = name[1:] if name.startswith(".") and name[1:] in OPS else name
+            return self.operator(ctx, op, pos, dotted=name.startswith("."))
+        if name in self.procs:
+            return self.user_call(ctx, name, pos, kw)
+        if name in self.structs:
+            st = self.structs[name]
+            es = [self.expr(ctx, a) for a in pos]
+            codes = []
+            for (fj, _), e in zip(st.fields, es):
+                codes.append(convert_to(e, st.ftys.get(fj, UNK)).code)
+            if len(es) != len(st.fields):
+                ctx.todo(f"constructor {name} called with {len(es)} of {len(st.fields)} fields")
+            if kw:
+                ctx.todo(f"keyword constructor {name}")
+            return E(wrap_call(st.fname, codes, paren_args=True, single=True), Ty("derived", 0, st.fname))
+        h = getattr(self, "f_" + BUILTIN_ALIASES.get(name, name).replace("!", "_b"), None)
+        if h is not None:
+            r = h(ctx, pos, kw)
+            if r is not None:
+                return r
+        if name in ELEMENTAL_MATH:
+            es = [self.expr(ctx, a) for a in pos]
+            fname = ELEMENTAL_MATH[name]
+            if name in ("real",) and es and es[0].ty.base != "complex":
+                return as_real(es[0])
+            if name in ("sqrt", "exp", "log", "log10", "sin", "cos", "tan", "asin", "acos",
+                        "sinh", "cosh", "tanh", "atan", "hypot", "erf", "erfc", "gamma"):
+                es = [as_real(e) for e in es]
+            t = es[0].ty if es else REAL
+            for e in es[1:]:
+                t = promote(t, e.ty)
+            if name == "imag":
+                t = REAL.r(t.rank)
+            return E(f"{fname}({', '.join(e.code for e in es)})", t)
+        where = ctx.proc.where if ctx.proc else {}
+        if name in where or name in FLOAT_NAMES or name in INT_NAMES or name == "Bool":
+            # conversion T(x)
+            t = self.type_of_typenode({"s": name}, where) or REAL
+            e = self.expr(ctx, pos[0]) if pos else E("0", INT)
+            return convert_to(e, t.r(e.ty.rank), explicit=True)
+        es = [self.expr(ctx, a) for a in pos]
+        ctx.todo(f"unknown function {name}")
+        return E(f"{translit(name)}({', '.join(e.code for e in es)})", UNK)
+
+    def user_call(self, ctx, name, pos, kw):
+        arg_es = [self.expr(ctx, a) for a in pos]
+        m = self.resolve(name, [e.ty for e in arg_es], len(kw))
+        args = self.call_args(ctx, m, pos, kw, arg_es)
+        if m.kind == "subroutine":
+            if m.ret_param is not None:
+                ctx.todo(f"{name} mutates its argument; call it as a statement")
+                return E(arg_es[m.ret_param].code if m.ret_param < len(arg_es) else "j2f_todo",
+                         arg_es[m.ret_param].ty if m.ret_param < len(arg_es) else UNK)
+            ctx.todo(f"{name} is a subroutine (it returns several values or none)")
+        rt = m.ret_ty
+        if m.elemental and arg_es:
+            rt = rt.r(max([rt.rank] + [e.ty.rank for e in arg_es]))
+        call_name_f = m.generic or m.fname
+        return E(wrap_call(call_name_f, args, paren_args=True, single=True), rt)
+
+    def filled(self, ctx, elem, dims_nodes, value):
+        dims = self.dims_list(ctx, dims_nodes)
+        if dims is None:
+            ctx.todo("array dimensions")
+            return E("j2f_todo_dims", UNK)
+        v = value
+        if elem.base == "real" and re.fullmatch(r"-?\d+", v):
+            v += ".0_dp"
+        if elem.base == "logical" and v in ("0", "1"):
+            v = ".false." if v == "0" else ".true."
+        if len(dims) == 1:
+            return E(f"spread({v}, 1, {dims[0]})", elem.r(1))
+        total = " * ".join(f"({d})" if not re.fullmatch(r"\w+", d) else d for d in dims)
+        return E(f"reshape(spread({v}, 1, {total}), [{', '.join(dims)}])", elem.r(len(dims)))
+
+    # ---- operators
+    def operator(self, ctx, op, pos, dotted=False):
+        if len(pos) == 1:
+            e = self.expr(ctx, pos[0])
+            if op == "-":
+                return E(f"-{paren(e, P_MUL)}", e.ty, P_UNARY)
+            if op == "+":
+                return e
+            if op == "!":
+                return E(f".not. {paren(e, P_NOT)}", LOG.r(e.ty.rank), P_NOT)
+            if op == "~":
+                return E(f"not({e.code})", e.ty)
+            if op in ("√",):
+                return E(f"sqrt({as_real(e).code})", REAL.r(e.ty.rank))
+            if op == "'":
+                return e
+        if op in ("+", "*") and len(pos) > 2:
+            # n-ary + and * associate to the left
+            acc = pos[0]
+            for x in pos[1:]:
+                acc = {"h": "call", "a": [{"s": ("." if dotted else "") + op}, acc, x]}
+            return self.expr(ctx, acc)
+        if len(pos) == 2:
+            if op == ":":
+                a, b = self.expr(ctx, pos[0]), self.expr(ctx, pos[1])
+                self.helpers.add("j2f_range")
+                return E(f"j2f_range({a.code}, {b.code})", INT.r(1))
+            if op == "*" and not dotted:
+                return self.times(ctx, pos[0], pos[1])
+            return self.binop(ctx, op, pos[0], pos[1], dotted)
+        if op == ":" and len(pos) == 3:
+            a, s, b = (self.expr(ctx, x) for x in pos)
+            self.helpers.add("j2f_range")
+            return E(f"j2f_range({a.code}, {b.code}, {s.code})", INT.r(1))
+        ctx.todo(f"operator {op} with {len(pos)} arguments")
+        return E("j2f_todo_op", UNK)
+
+    def times(self, ctx, an, bn):
+        a_adj = is_expr(an, "'")
+        a = self.expr(ctx, A(an)[0] if a_adj else an)
+        b = self.expr(ctx, bn)
+        if a.ty.rank >= 1 and b.ty.rank >= 1:
+            if a_adj and a.ty.rank == 1 and b.ty.rank == 1:
+                return E(f"dot_product({a.code}, {b.code})", promote(a.ty, b.ty).r(0))
+            if a_adj and a.ty.rank == 2:
+                a = E(f"transpose({a.code})", a.ty)
+            if a.ty.rank == 1 and b.ty.rank == 1:
+                ctx.todo("vector * vector (outer product?)")
+            rank = 1 if (a.ty.rank == 1 or b.ty.rank == 1) else 2
+            return E(f"matmul({a.code}, {b.code})", promote(a.ty, b.ty).r(rank))
+        if a_adj:
+            a = self.expr(ctx, an)
+        t = promote(a.ty, b.ty)
+        return E(f"{paren(a, P_MUL)} * {paren(b, P_MUL + 0.5)}", t, P_MUL)
+
+    def binop(self, ctx, op, an, bn, dotted=False):
+        a, b = self.expr(ctx, an), self.expr(ctx, bn)
+        if op in ("+", "-"):
+            t = promote(a.ty, b.ty)
+            left = a.code if a.prec == P_UNARY else paren(a, P_ADD)
+            return E(f"{left} {op} {paren(b, P_ADD + 0.5)}", t, P_ADD)
+        if op in ("*",):
+            return E(f"{paren(a, P_MUL)} * {paren(b, P_MUL + 0.5)}", promote(a.ty, b.ty), P_MUL)
+        if op == "/":
+            if b.ty.rank > 0 and not dotted:
+                ctx.todo("division by an array (right division)")
+            if a.ty.base == "integer" and b.ty.base == "integer":
+                a, b = as_real(a), as_real(b)
+            t = promote(a.ty, b.ty)
+            return E(f"{paren(a, P_MUL)} / {paren(b, P_MUL + 0.5)}", t, P_MUL)
+        if op == "\\":
+            ctx.todo("left division A \\ b: call a LAPACK solver")
+            return E(f"j2f_todo_solve({a.code}, {b.code})", b.ty)
+        if op == "^":
+            t = promote(a.ty, b.ty)
+            if a.ty.rank == 2 and not dotted:
+                ctx.todo("matrix power")
+            if a.ty.base == "integer" and b.ty.base == "real":
+                a = as_real(a)
+            return E(f"{paren(a, P_POW + 0.5)}**{paren(b, P_POW)}", t, P_POW)
+        if op in ("÷",):
+            return E(f"{paren(a, P_MUL)} / {paren(b, P_MUL + 0.5)}", promote(a.ty, b.ty), P_MUL)
+        if op in ("%",):
+            return E(f"mod({a.code}, {b.code})", promote(a.ty, b.ty))
+        if op in CMP_OPS:
+            fop = CMP_OPS[op]
+            rank = max(a.ty.rank, b.ty.rank)
+            if a.ty.base == "logical" and b.ty.base == "logical":
+                fop = {"==": ".eqv.", "/=": ".neqv."}.get(fop, fop)
+            if (a.ty.base == "integer") != (b.ty.base == "integer") and a.ty.known and b.ty.known \
+                    and "real" in (a.ty.base, b.ty.base):
+                if re.fullmatch(r"-?\d+", a.code):
+                    a = as_real(a)
+                if re.fullmatch(r"-?\d+", b.code):
+                    b = as_real(b)
+            if is_sym(an, "nothing") or is_sym(bn, "nothing"):
+                other = bn if is_sym(an, "nothing") else an
+                v = ctx.vars.get(other["s"]) if is_sym(other) else None
+                if v is not None and v.nothing_default and op in ("===", "==", "!==", "!=", "≠"):
+                    if op in ("===", "=="):
+                        return E(f".not. present({v.fname})", LOG, P_NOT)
+                    return E(f"present({v.fname})", LOG)
+                ctx.todo("comparison with nothing")
+            return E(f"{paren(a, P_CMP + 0.5)} {fop} {paren(b, P_CMP + 0.5)}", LOG.r(rank), P_CMP)
+        if op in ("&", "|", "⊻", "xor"):
+            if a.ty.base == "logical":
+                fop = {"&": ".and.", "|": ".or.", "⊻": ".neqv.", "xor": ".neqv."}[op]
+                p = {"&": P_AND, "|": P_OR}.get(op, P_OR)
+                return E(f"{paren(a, p)} {fop} {paren(b, p + 0.5)}", LOG.r(max(a.ty.rank, b.ty.rank)), p)
+            f = {"&": "iand", "|": "ior", "⊻": "ieor", "xor": "ieor"}[op]
+            return E(f"{f}({a.code}, {b.code})", INT)
+        if op in ("<<", ">>"):
+            return E(f"shiftl({a.code}, {b.code})" if op == "<<" else f"shifta({a.code}, {b.code})", INT)
+        if op in ("in", "∈", "∉"):
+            r = E(f"any({a.code} == {b.code})", LOG)
+            return r if op != "∉" else E(f".not. {r.code}", LOG, P_NOT)
+        ctx.todo(f"operator {op}")
+        return E(f"j2f_todo_op({a.code}, {b.code})", UNK)
+
+    # ---- builtin functions: f_<name>(ctx, pos, kw) -> E or None
+    def f_length(self, ctx, pos, kw):
+        e = self.expr(ctx, pos[0])
+        if e.ty.base == "character" and e.ty.rank == 0:
+            return E(f"len({e.code})", INT)
+        return E(f"size({e.code})", INT)
+
+    def f_size(self, ctx, pos, kw):
+        e = self.expr(ctx, pos[0])
+        if e.ty.dname == "sparse_csc":
+            if len(pos) > 1:
+                d = self.expr(ctx, pos[1])
+                return E({"1": f"{e.code}%m", "2": f"{e.code}%n"}.get(d.code, f"j2f_todo_size"), INT)
+            return E(f"[{e.code}%m, {e.code}%n]", INT.r(1))
+        if len(pos) > 1:
+            d = self.expr(ctx, pos[1])
+            return E(f"size({e.code}, {d.code})", INT)
+        return E(f"shape({e.code})", INT.r(1))
+
+    def f_ndims(self, ctx, pos, kw):
+        return E(f"rank({self.expr(ctx, pos[0]).code})", INT)
+
+    def f_isempty(self, ctx, pos, kw):
+        e = self.expr(ctx, pos[0])
+        return E(f"size({e.code}) == 0", LOG, P_CMP)
+
+    def reduction(self, ctx, fname, pos, kw, abs2=False):
+        if len(pos) == 2:
+            f = qname(pos[0])
+            e = self.expr(ctx, pos[1])
+            if f == "abs":
+                inner = f"abs({e.code})"
+            elif f == "abs2":
+                inner = f"{paren(e, P_POW + 0.5)}**2"
+            elif f in ELEMENTAL_MATH:
+                inner = f"{ELEMENTAL_MATH[f]}({e.code})"
+            elif f in self.procs:
+                for m in self.procs[f]:
+                    m.elemental = True
+                inner = f"{self.procs[f][0].fname}({e.code})"
+            else:
+                ctx.todo(f"reduction with function {jstr(pos[0])}")
+                inner = e.code
+            e = E(inner, e.ty)
+        else:
+            e = self.expr(ctx, pos[0])
+        dims = dict(kw).get("dims")
+        if dims is not None:
+            d = self.expr(ctx, dims)
+            ctx.todo("reduction with dims keeps a singleton dimension in Julia")
+            return E(f"{fname}({e.code}, dim={d.code})", e.ty.r(max(e.ty.rank - 1, 1)))
+        return E(f"{fname}({e.code})", e.ty.elem())
+
+    def f_sum(self, ctx, pos, kw):
+        return self.reduction(ctx, "sum", pos, kw)
+
+    def f_prod(self, ctx, pos, kw):
+        return self.reduction(ctx, "product", pos, kw)
+
+    def f_maximum(self, ctx, pos, kw):
+        return self.reduction(ctx, "maxval", pos, kw)
+
+    def f_minimum(self, ctx, pos, kw):
+        return self.reduction(ctx, "minval", pos, kw)
+
+    def f_any(self, ctx, pos, kw):
+        return self.reduction(ctx, "any", pos, kw)
+
+    def f_all(self, ctx, pos, kw):
+        return self.reduction(ctx, "all", pos, kw)
+
+    def f_count(self, ctx, pos, kw):
+        r = self.reduction(ctx, "count", pos, kw)
+        return E(r.code, INT)
+
+    def f_argmax(self, ctx, pos, kw):
+        return E(f"maxloc({self.expr(ctx, pos[0]).code}, 1)", INT)
+
+    def f_argmin(self, ctx, pos, kw):
+        return E(f"minloc({self.expr(ctx, pos[0]).code}, 1)", INT)
+
+    def f_max(self, ctx, pos, kw):
+        es = [self.expr(ctx, a) for a in pos]
+        return self.minmax(ctx, "max", es)
+
+    def f_min(self, ctx, pos, kw):
+        es = [self.expr(ctx, a) for a in pos]
+        return self.minmax(ctx, "min", es)
+
+    def minmax(self, ctx, f, es):
+        if len(es) == 1:
+            return E(f"{f}val({es[0].code})", es[0].ty.elem())
+        t = es[0].ty
+        for e in es[1:]:
+            t = promote(t, e.ty)
+        return E(f"{f}({', '.join(convert_to(e, t.r(e.ty.rank)).code for e in es)})", t)
+
+    def f_dot(self, ctx, pos, kw):
+        a, b = self.expr(ctx, pos[0]), self.expr(ctx, pos[1])
+        if len(pos) == 3:
+            c = self.expr(ctx, pos[2])
+            return E(f"dot_product({a.code}, matmul({b.code}, {c.code}))", REAL)
+        return E(f"dot_product({a.code}, {b.code})", promote(a.ty, b.ty).r(0))
+
+    def f_norm(self, ctx, pos, kw):
+        e = self.expr(ctx, pos[0])
+        if len(pos) == 1:
+            if e.ty.rank == 2:
+                return E(f"sqrt(sum({e.code}**2))", REAL)
+            if e.ty.rank == 0:
+                return E(f"abs({e.code})", REAL)
+            return E(f"norm2({e.code})", REAL)
+        p = pos[1]
+        if is_sym(p, "Inf") or (is_float(p) and p.get("f") == "Inf"):
+            return E(f"maxval(abs({e.code}))", REAL)
+        if is_int(p) and p["i"] == "1":
+            return E(f"sum(abs({e.code}))", REAL)
+        if is_int(p) and p["i"] == "2":
+            return E(f"norm2({e.code})", REAL)
+        pe = self.expr(ctx, p)
+        return E(f"sum(abs({e.code})**{paren(pe, P_POW)})**(1.0_dp/{paren(pe, P_MUL + 0.5)})", REAL)
+
+    def f_abs2(self, ctx, pos, kw):
+        e = self.expr(ctx, pos[0])
+        return E(f"{paren(e, P_POW + 0.5)}**2", e.ty, P_POW)
+
+    def f_sign(self, ctx, pos, kw):
+        e = self.expr(ctx, pos[0])
+        if e.ty.base == "integer":
+            self.helpers.add("j2f_isign")
+            return E(f"j2f_isign({e.code})", e.ty)
+        self.helpers.add("j2f_sign")
+        return E(f"j2f_sign({e.code})", e.ty)
+
+    def f_copysign(self, ctx, pos, kw):
+        a, b = self.expr(ctx, pos[0]), self.expr(ctx, pos[1])
+        return E(f"sign({a.code}, {b.code})", a.ty)
+
+    def f_floor(self, ctx, pos, kw):
+        return self.rounding(ctx, "floor", pos)
+
+    def f_ceil(self, ctx, pos, kw):
+        return self.rounding(ctx, "ceiling", pos)
+
+    def f_round(self, ctx, pos, kw):
+        if kw:
+            ctx.todo("round with digits/sigdigits")
+        return self.rounding(ctx, "nint", pos)
+
+    def f_trunc(self, ctx, pos, kw):
+        return self.rounding(ctx, "int", pos)
+
+    def rounding(self, ctx, f, pos):
+        where = ctx.proc.where if ctx.proc else {}
+        if len(pos) == 2 and self.is_type_node(pos[0], where):
+            t = self.type_of_typenode(pos[0], where)
+            e = self.expr(ctx, pos[1])
+            if t is not None and t.base == "integer":
+                return E(f"{f}({e.code})", INT.r(e.ty.rank))
+            pos = pos[1:]
+        e = self.expr(ctx, pos[0])
+        if e.ty.base == "integer":
+            return e
+        real_f = {"floor": "floor", "ceiling": "ceiling", "nint": "anint", "int": "aint"}[f]
+        if real_f in ("anint", "aint"):
+            if f == "nint":
+                ctx.todo("Julia round() rounds half to even; Fortran anint() rounds half away from zero")
+            return E(f"{real_f}({e.code})", e.ty)
+        return E(f"real({real_f}({e.code}), dp)", e.ty)
+
+    def f_div(self, ctx, pos, kw):
+        a, b = self.expr(ctx, pos[0]), self.expr(ctx, pos[1])
+        if a.ty.base == "real" or b.ty.base == "real":
+            return E(f"aint({a.code} / {b.code})", REAL)
+        return E(f"{paren(a, P_MUL)} / {paren(b, P_MUL + 0.5)}", INT, P_MUL)
+
+    def f_fld(self, ctx, pos, kw):
+        self.helpers.add("j2f_fld")
+        a, b = self.expr(ctx, pos[0]), self.expr(ctx, pos[1])
+        return E(f"j2f_fld({a.code}, {b.code})", INT)
+
+    def f_cld(self, ctx, pos, kw):
+        self.helpers.add("j2f_cld")
+        a, b = self.expr(ctx, pos[0]), self.expr(ctx, pos[1])
+        return E(f"j2f_cld({a.code}, {b.code})", INT)
+
+    def f_rem(self, ctx, pos, kw):
+        a, b = self.expr(ctx, pos[0]), self.expr(ctx, pos[1])
+        return E(f"mod({a.code}, {b.code})", promote(a.ty, b.ty))
+
+    def f_mod(self, ctx, pos, kw):
+        a, b = self.expr(ctx, pos[0]), self.expr(ctx, pos[1])
+        return E(f"modulo({a.code}, {b.code})", promote(a.ty, b.ty))
+
+    def f_ifelse(self, ctx, pos, kw):
+        c, x, y = (self.expr(ctx, a) for a in pos)
+        t = unify(x.ty, y.ty)
+        return E(f"merge({convert_to(x, t).code}, {convert_to(y, t).code}, {c.code})", t)
+
+    def f_zero(self, ctx, pos, kw):
+        return self.typed_const(ctx, pos, "0")
+
+    def f_one(self, ctx, pos, kw):
+        return self.typed_const(ctx, pos, "1")
+
+    def typed_const(self, ctx, pos, v):
+        where = ctx.proc.where if ctx.proc else {}
+        if pos and self.is_type_node(pos[0], where):
+            t = self.type_of_typenode(pos[0], where) or REAL
+        else:
+            e = self.expr(ctx, pos[0]) if pos else E("0", REAL)
+            t = e.ty.elem() if e.ty.known else REAL
+            if e.ty.rank > 0:
+                return E(f"0 * {e.code}" if v == "0" else f"0 * {e.code} + 1", e.ty)
+        if t.base == "real":
+            return E(f"{v}.0_dp", REAL)
+        if t.base == "logical":
+            return E(".false." if v == "0" else ".true.", LOG)
+        return E(v, t)
+
+    def f_eps(self, ctx, pos, kw):
+        where = ctx.proc.where if ctx.proc else {}
+        if not pos or self.is_type_node(pos[0], where):
+            return E("epsilon(1.0_dp)", REAL)
+        return E(f"spacing({self.expr(ctx, pos[0]).code})", REAL)
+
+    def f_floatmax(self, ctx, pos, kw):
+        return E("huge(1.0_dp)", REAL)
+
+    def f_floatmin(self, ctx, pos, kw):
+        return E("tiny(1.0_dp)", REAL)
+
+    def f_typemax(self, ctx, pos, kw):
+        where = ctx.proc.where if ctx.proc else {}
+        t = self.type_of_typenode(pos[0], where) if pos else INT
+        if t is not None and t.base == "real":
+            self.uses_ieee = True
+            return E("ieee_value(0.0_dp, ieee_positive_inf)", REAL)
+        return E("huge(0)", INT)
+
+    def f_typemin(self, ctx, pos, kw):
+        where = ctx.proc.where if ctx.proc else {}
+        t = self.type_of_typenode(pos[0], where) if pos else INT
+        if t is not None and t.base == "real":
+            self.uses_ieee = True
+            return E("ieee_value(0.0_dp, ieee_negative_inf)", REAL)
+        return E("(-huge(0) - 1)", INT)
+
+    def f_sqrt(self, ctx, pos, kw):
+        e = as_real(self.expr(ctx, pos[0]))
+        return E(f"sqrt({e.code})", e.ty)
+
+    def f_cbrt(self, ctx, pos, kw):
+        e = as_real(self.expr(ctx, pos[0]))
+        return E(f"sign(abs({e.code})**(1.0_dp/3.0_dp), {e.code})", e.ty)
+
+    def f_log(self, ctx, pos, kw):
+        if len(pos) == 2:
+            b, x = as_real(self.expr(ctx, pos[0])), as_real(self.expr(ctx, pos[1]))
+            return E(f"log({x.code}) / log({b.code})", x.ty, P_MUL)
+        e = as_real(self.expr(ctx, pos[0]))
+        return E(f"log({e.code})", e.ty)
+
+    def f_log2(self, ctx, pos, kw):
+        e = as_real(self.expr(ctx, pos[0]))
+        return E(f"log({e.code}) / log(2.0_dp)", e.ty, P_MUL)
+
+    def f_log1p(self, ctx, pos, kw):
+        e = as_real(self.expr(ctx, pos[0]))
+        return E(f"log(1.0_dp + {e.code})", e.ty)
+
+    def f_expm1(self, ctx, pos, kw):
+        e = as_real(self.expr(ctx, pos[0]))
+        return E(f"exp({e.code}) - 1.0_dp", e.ty, P_ADD)
+
+    def f_exp2(self, ctx, pos, kw):
+        e = as_real(self.expr(ctx, pos[0]))
+        return E(f"2.0_dp**{paren(e, P_POW)}", e.ty, P_POW)
+
+    def f_inv(self, ctx, pos, kw):
+        e = self.expr(ctx, pos[0])
+        if e.ty.rank == 2:
+            ctx.todo("matrix inverse: call LAPACK")
+        return E(f"1.0_dp / {paren(e, P_MUL + 0.5)}", promote(REAL, e.ty), P_MUL)
+
+    def f_fma(self, ctx, pos, kw):
+        a, b, c = (self.expr(ctx, x) for x in pos)
+        return E(f"{paren(a, P_MUL)} * {paren(b, P_MUL + 0.5)} + {paren(c, P_ADD + 0.5)}",
+                 promote(promote(a.ty, b.ty), c.ty), P_ADD)
+
+    f_muladd = f_fma
+
+    def f_isnan(self, ctx, pos, kw):
+        self.uses_ieee = True
+        e = self.expr(ctx, pos[0])
+        return E(f"ieee_is_nan({e.code})", LOG.r(e.ty.rank))
+
+    def f_isfinite(self, ctx, pos, kw):
+        self.uses_ieee = True
+        e = self.expr(ctx, pos[0])
+        return E(f"ieee_is_finite({e.code})", LOG.r(e.ty.rank))
+
+    def f_isinf(self, ctx, pos, kw):
+        self.uses_ieee = True
+        e = self.expr(ctx, pos[0])
+        return E(f"(.not. ieee_is_finite({e.code}) .and. .not. ieee_is_nan({e.code}))", LOG.r(e.ty.rank))
+
+    def f_iszero(self, ctx, pos, kw):
+        e = self.expr(ctx, pos[0])
+        z = "0" if e.ty.base == "integer" else "0.0_dp"
+        if e.ty.rank:
+            return E(f"all({e.code} == {z})", LOG)
+        return E(f"{paren(e, P_CMP + 0.5)} == {z}", LOG, P_CMP)
+
+    def f_isone(self, ctx, pos, kw):
+        e = self.expr(ctx, pos[0])
+        z = "1" if e.ty.base == "integer" else "1.0_dp"
+        return E(f"{paren(e, P_CMP + 0.5)} == {z}", LOG, P_CMP)
+
+    def f_iseven(self, ctx, pos, kw):
+        return E(f"mod({self.expr(ctx, pos[0]).code}, 2) == 0", LOG, P_CMP)
+
+    def f_isodd(self, ctx, pos, kw):
+        return E(f"mod({self.expr(ctx, pos[0]).code}, 2) /= 0", LOG, P_CMP)
+
+    def f_float(self, ctx, pos, kw):
+        e = self.expr(ctx, pos[0])
+        return convert_to(e, REAL.r(e.ty.rank), explicit=True)
+
+    def f_convert(self, ctx, pos, kw):
+        where = ctx.proc.where if ctx.proc else {}
+        t = self.type_of_typenode(pos[0], where) or REAL
+        e = self.expr(ctx, pos[1])
+        return convert_to(e, t.r(max(t.rank, e.ty.rank)), explicit=True)
+
+    def f_oftype(self, ctx, pos, kw):
+        a, b = self.expr(ctx, pos[0]), self.expr(ctx, pos[1])
+        return convert_to(b, a.ty, explicit=True)
+
+    def f_Ref(self, ctx, pos, kw):
+        return self.expr(ctx, pos[0]) if pos else None
+
+    def f_view(self, ctx, pos, kw):
+        return self.index(ctx, {"h": "ref", "a": list(pos)})
+
+    def f_copy(self, ctx, pos, kw):
+        return self.expr(ctx, pos[0])
+
+    f_deepcopy = f_copy
+    f_collect = None
+
+    def f_vec(self, ctx, pos, kw):
+        e = self.expr(ctx, pos[0])
+        if e.ty.rank <= 1:
+            return e
+        return E(f"reshape({e.code}, [size({e.code})])", e.ty.r(1))
+
+    def f_reshape(self, ctx, pos, kw):
+        e = self.expr(ctx, pos[0])
+        dims = pos[1:]
+        if len(dims) == 1 and is_expr(dims[0], "tuple"):
+            dims = A(dims[0])
+        ds = [self.expr(ctx, d).code for d in dims]
+        return E(f"reshape({e.code}, [{', '.join(ds)}])", e.ty.r(len(ds)))
+
+    def f_transpose(self, ctx, pos, kw):
+        e = self.expr(ctx, pos[0])
+        return E(f"transpose({e.code})", e.ty)
+
+    f_adjoint = f_transpose
+    f_permutedims = f_transpose
+
+    def f_reverse(self, ctx, pos, kw):
+        e = self.expr(ctx, pos[0])
+        if call_name(pos[0]) == ":":
+            r = self.range_bounds(ctx, pos[0])
+            self.helpers.add("j2f_range")
+            return E(f"j2f_range({r[1]}, {r[0]}, -1)", INT.r(1))
+        return E(f"{e.code}(size({e.code}):1:-1)", e.ty)
+
+    def f_first(self, ctx, pos, kw):
+        e = self.expr(ctx, pos[0])
+        return E(f"{e.code}(1)", e.ty.elem())
+
+    def f_last(self, ctx, pos, kw):
+        e = self.expr(ctx, pos[0])
+        return E(f"{e.code}(size({e.code}))", e.ty.elem())
+
+    def f_cumsum(self, ctx, pos, kw):
+        self.helpers.add("j2f_cumsum")
+        e = self.expr(ctx, pos[0])
+        return E(f"j2f_cumsum({e.code})", e.ty)
+
+    def f_vcat(self, ctx, pos, kw):
+        es = [self.expr(ctx, a) for a in pos]
+        t = UNK
+        for e in es:
+            t = unify(t, e.ty.elem())
+        return E("[" + ", ".join(convert_to(e, t).code for e in es) + "]", t.r(1))
+
+    def f_zeros(self, ctx, pos, kw):
+        return self.fill_like(ctx, pos, "0", REAL)
+
+    def f_ones(self, ctx, pos, kw):
+        return self.fill_like(ctx, pos, "1", REAL)
+
+    def f_falses(self, ctx, pos, kw):
+        return self.filled(ctx, LOG, pos, ".false.")
+
+    def f_trues(self, ctx, pos, kw):
+        return self.filled(ctx, LOG, pos, ".true.")
+
+    def fill_like(self, ctx, pos, v, elem):
+        where = ctx.proc.where if ctx.proc else {}
+        if pos and self.is_type_node(pos[0], where):
+            elem = self.type_of_typenode(pos[0], where) or REAL
+            pos = pos[1:]
+        return self.filled(ctx, elem, pos, v)
+
+    def f_fill(self, ctx, pos, kw):
+        v = self.expr(ctx, pos[0])
+        return self.filled(ctx, v.ty, pos[1:], v.code)
+
+    def f_similar(self, ctx, pos, kw):
+        e = self.expr(ctx, pos[0])
+        if len(pos) == 1:
+            return E(f"0 * {e.code}", e.ty, P_MUL)
+        return self.filled(ctx, e.ty.elem(), pos[1:], "0")
+
+    def f_nnz(self, ctx, pos, kw):
+        e = self.expr(ctx, pos[0])
+        return E(f"size({e.code}%nzval)", INT)
+
+    def f_nonzeros(self, ctx, pos, kw):
+        e = self.expr(ctx, pos[0])
+        return E(f"{e.code}%nzval", REAL.r(1))
+
+    def f_rowvals(self, ctx, pos, kw):
+        e = self.expr(ctx, pos[0])
+        return E(f"{e.code}%rowval", INT.r(1))
+
+    def f_SparseMatrixCSC(self, ctx, pos, kw):
+        self.uses_sparse = True
+        es = [self.expr(ctx, a) for a in pos]
+        if len(es) == 5:
+            es[4] = convert_to(es[4], REAL.r(1))
+            return E(f"sparse_csc({', '.join(e.code for e in es)})", Ty("derived", 0, "sparse_csc"))
+        ctx.todo("SparseMatrixCSC constructor")
+        return None
+
+    def f_Int(self, ctx, pos, kw):
+        e = self.expr(ctx, pos[0])
+        return convert_to(e, INT.r(e.ty.rank), explicit=True)
+
+    def f_string(self, ctx, pos, kw):
+        es = [self.expr(ctx, a) for a in pos]
+        if all(e.ty.base == "character" for e in es):
+            return E(" // ".join(e.code for e in es), STR, P_CAT)
+        ctx.todo("string() of a number: use an internal write")
+        return E(" // ".join(e.code for e in es), STR, P_CAT)
+
+    def f_isnothing(self, ctx, pos, kw):
+        v = ctx.vars.get(pos[0]["s"]) if pos and is_sym(pos[0]) else None
+        if v is not None and v.nothing_default:
+            return E(f".not. present({v.fname})", LOG, P_NOT)
+        ctx.todo("isnothing: Fortran has no nothing; use allocated() or present()")
+        return E(".false.", LOG)
+
+    def f_isa(self, ctx, pos, kw):
+        ctx.todo("isa: use select type with a polymorphic variable")
+        return E(".false.", LOG)
+
+    def f_ntuple(self, ctx, pos, kw):
+        return None
+
+    def f_time(self, ctx, pos, kw):
+        ctx.todo("time(): use cpu_time or system_clock")
+        return E("0.0_dp", REAL)
+
+    def f_rand(self, ctx, pos, kw):
+        ctx.todo("rand(): use random_number")
+        return E("0.0_dp", REAL)
+
+    def f_randn(self, ctx, pos, kw):
+        ctx.todo("randn(): needs a normal random number generator")
+        return E("0.0_dp", REAL)
+
+    # ---- output
+    def translate(self):
+        key, ast = self.load(self.main_file)
+        self.main_file = key
+        self.collect(key, ast)
+        self.analyze()
+        self.const_tys = {}
+        return self.render()
+
+    def render(self):
+        out = []
+        decl_lines = []
+        contains = []
+        main = None
+        # constants
+        cctx = Ctx(self, None, True)
+        for jn, (fn, node, file, line) in self.consts.items():
+            e = self.expr(cctx, node)
+            self.const_tys[jn] = e.ty
+        # final passes
+        all_procs = [p for ms in self.procs.values() for p in ms]
+        for p in all_procs:
+            self.safe(self.gen_proc, p, False)
+        generics = {}
+        items_text = []
+        for kind, obj, file, line in self.items:
+            if kind == "proc":
+                obj_cmts = []
+                for _, txt in self.comments.take(file, 0, line - 1 if line else 0):
+                    obj_cmts.extend(fortran_comment_lines(txt))
+                try:
+                    text = self.gen_proc(obj, final=True)
+                except Exception as ex:
+                    if self.debug:
+                        raise
+                    self.n_todo += 1
+                    text = [f"! TODO(j2f): j2f could not translate {obj.jname} "
+                            f"({type(ex).__name__}: {ex})"]
+                contains.append("")
+                contains.extend(obj_cmts)
+                contains.extend(text)
+                if obj.generic:
+                    generics.setdefault(obj.generic, []).append(obj.fname)
+            elif kind == "struct":
+                pre = []
+                for _, txt in self.comments.take(file, 0, line):
+                    pre.extend(fortran_comment_lines(txt))
+                decl_lines.append("")
+                decl_lines.extend(pre)
+                decl_lines.extend(self.struct_text(obj))
+            elif kind == "const":
+                fn, node, f2, l2 = self.consts[obj]
+                for _, txt in self.comments.take(file, 0, line):
+                    decl_lines.extend(fortran_comment_lines(txt))
+                cctx.final = True
+                e = self.expr(cctx, node)
+                for t in cctx.todos:
+                    decl_lines.append(f"! TODO(j2f): {t}")
+                cctx.todos = []
+                t = e.ty if e.ty.known else REAL
+                if t.rank == 0 and t.base != "character":
+                    decl_lines.append(f"{t.decl()}, parameter :: {fn} = {e.code}")
+                elif t.base == "character":
+                    decl_lines.append(f"character(len=*), parameter :: {fn} = {e.code}")
+                else:
+                    decl_lines.append(f"{t.decl()}, parameter :: {fn}({', '.join([':'] * t.rank).replace(':', '*')}) = {e.code}")
+            elif kind == "doc":
+                contains.append("")
+                for ln in obj.strip("\n").split("\n"):
+                    contains.append(("! " + ln).rstrip())
+            elif kind == "comment":
+                (contains if contains else decl_lines).append(f"! {obj}")
+            elif kind == "todo":
+                self.n_todo += 1
+                (contains if contains else decl_lines).append(f"! TODO(j2f): {obj}")
+        main = self.gen_main(final=True)
+        has_module = bool(contains or decl_lines or self.helpers or self.uses_sparse or self.uses_pi
+                          or self.uses_ieee)
+        if main is not None and not has_module:
+            has_module = True
+        mod = [f"module {self.module_name}"]
+        if self.uses_ieee:
+            mod.append("use, intrinsic :: ieee_arithmetic, only: ieee_value, ieee_positive_inf, "
+                       "ieee_negative_inf, ieee_quiet_nan, ieee_is_nan, ieee_is_finite")
+        mod.append("implicit none")
+        mod.append("private")
+        mod.append("integer, parameter, public :: dp = kind(1.0d0)")
+        if self.uses_pi:
+            mod.append("real(dp), parameter, public :: pi = acos(-1.0_dp)")
+        public = []
+        if self.uses_sparse:
+            mod.append("")
+            mod.extend(SPARSE_TYPE.split("\n"))
+            public.append("sparse_csc")
+        for st in self.structs.values():
+            public.append(st.fname)
+        for jn, c in self.consts.items():
+            public.append(c[0])
+        for name, methods in self.procs.items():
+            for m in methods:
+                if not m.generic:
+                    public.append(m.fname)
+        public.extend(generics)
+        mod.extend(decl_lines)
+        if public:
+            mod.extend(wrap_line("public :: " + ", ".join(dict.fromkeys(public))))
+        for g, specs in generics.items():
+            mod.append(f"interface {g}")
+            mod.extend("   " + x for x in wrap_line("module procedure " + ", ".join(specs)))
+            mod.append(f"end interface {g}")
+        helpers = [HELPERS[h] for h in sorted(self.helpers)]
+        if contains or helpers:
+            mod.append("")
+            mod.append("contains")
+            mod.extend(contains)
+            for hcode in helpers:
+                mod.append("")
+                mod.extend(hcode.split("\n"))
+        mod.append("")
+        mod.append(f"end module {self.module_name}")
+        if self.helpers:
+            # helpers are used by the main program too
+            idx = mod.index("private")
+            mod.insert(idx + 2, "public :: " + ", ".join(sorted(self.helpers)))
+        out.extend(mod)
+        if main is not None:
+            out.append("")
+            out.extend(main)
+        final = []
+        for line in out:
+            if len(line) > 132 and not line.lstrip().startswith("!"):
+                final.extend(wrap_line(line))
+            else:
+                final.append(line)
+        return "\n".join(final) + "\n"
+
+    def struct_text(self, st):
+        out = [f"type :: {st.fname}"]
+        for fj, tn in st.fields:
+            t = st.ftys[fj]
+            fn = st.fnames[fj]
+            if not t.known:
+                out.append(f"   ! TODO(j2f): field {fj} has type {jstr(tn) if tn else 'Any'}")
+                self.n_todo += 1
+                t = REAL
+            out.append("   " + decl_line(t, fn, alloc=t.rank > 0, component=True))
+        if getattr(st, "inner_ctors", False):
+            out.append("   ! TODO(j2f): inner constructor(s) not translated")
+            self.n_todo += 1
+        out.append(f"end type {st.fname}")
+        return out
+
+
+# --------------------------------------------------------------------------
+# Helpers used by the translator
+# --------------------------------------------------------------------------
+
+OPS = {"+", "-", "*", "/", "\\", "^", "÷", "%", "==", "!=", "≠", "<", "<=", "≤", ">",
+       ">=", "≥", "===", "!==", "!", "&", "|", "⊻", "xor", ":", "<<", ">>", "~", "√",
+       "in", "∈", "∉"}
+CMP_OPS = {"==": "==", "!=": "/=", "≠": "/=", "<": "<", "<=": "<=", "≤": "<=", ">": ">",
+           ">=": ">=", "≥": ">=", "===": "==", "!==": "/="}
+BUILTIN_ALIASES = {"Float64": "float", "Int64": "Int", "Int32": "Int"}
+
+
+def needs_short_circuit(n):
+    """True for a && b or a || b where evaluating b when it is not needed
+    could fail: b indexes an array, calls a function, or a tests presence."""
+    if is_expr(n, "block"):
+        rs = real_stmts(n)
+        n = rs[-1] if rs else n
+    if not is_expr(n, "&&", "||"):
+        return False
+    a, b = A(n)
+    if needs_short_circuit(a) or needs_short_circuit(b):
+        return True
+    risky = any(is_expr(x, "ref") or (is_expr(x, "call") and call_name(x) not in OPS
+                                       and call_name(x) not in ("abs", "sqrt", "min", "max"))
+                or field_access(x) for x in walk(b))
+    tests_nothing = any(is_sym(x, "nothing") or call_name(x) == "isnothing" for x in walk(a))
+    return risky or tests_nothing
+
+
+def make_param(a, keyword=False):
+    default = None
+    if is_expr(a, "kw"):
+        a, default = A(a)
+    if is_sym(a):
+        return Param(a["s"], None, default, keyword)
+    if is_expr(a, "::"):
+        if len(A(a)) == 2 and is_sym(A(a)[0]):
+            return Param(A(a)[0]["s"], A(a)[1], default, keyword)
+        if len(A(a)) == 1:
+            return Param("unused_" + jstr(A(a)[0]).replace("{", "_").replace("}", ""), A(a)[0], default, keyword)
+    if is_expr(a, "..."):
+        return None
+    return None
+
+
+def is_function_lhs(n):
+    if is_expr(n, "where"):
+        return is_function_lhs(A(n)[0])
+    if is_expr(n, "::"):
+        return is_function_lhs(A(n)[0])
+    return is_expr(n, "call") and (is_sym(A(n)[0]) or is_expr(A(n)[0], "curly", "."))
+
+
+def field_access(n):
+    return is_expr(n, ".") and len(A(n)) == 2 and isinstance(A(n)[1], dict) and "q" in A(n)[1]
+
+
+def is_simple_designator(code):
+    return re.fullmatch(r"[A-Za-z]\w*(%\w+|\([^()]*\))*", code) is not None
+
+
+def has_call(n):
+    if n is None:
+        return False
+    return any(is_expr(x, "call") and call_name(x) not in OPS for x in walk(n))
+
+
+def convert_to(e, t, explicit=False):
+    """Convert expression e to type t where Fortran needs it."""
+    if t is None or not t.known or not e.ty.known:
+        return e
+    if t.base == "real" and e.ty.base in ("integer", "logical"):
+        return as_real(e)
+    if t.base == "integer" and e.ty.base == "real" and explicit:
+        return E(f"int({e.code})", INT.r(e.ty.rank))
+    if t.base == "complex" and e.ty.base in ("real", "integer"):
+        return E(f"cmplx({e.code}, kind=dp)", CPLX.r(e.ty.rank))
+    if t.base == "logical" and e.ty.base == "integer" and explicit:
+        return E(f"({e.code} /= 0)", LOG)
+    return e
+
+
+def decl_line(ty, name, intent=None, optional=False, dummy=False, alloc=False, component=False):
+    t = ty.decl(dummy=dummy)
+    attrs = [t]
+    if ty.base == "character" and component:
+        attrs = ["character(len=:), allocatable"]
+    if intent:
+        attrs.append(f"intent({intent})")
+    if optional:
+        attrs.append("optional")
+    dims = ""
+    if ty.rank > 0:
+        dims = "(" + ",".join([":"] * ty.rank) + ")"
+        if alloc or (not dummy):
+            if "allocatable" not in attrs[0]:
+                attrs.append("allocatable")
+    return f"{', '.join(attrs)} :: {name}{dims}"
+
+
+def add_implicit_return(body, top=False):
+    """Turn the value of the last expression of a function into a return."""
+    stmts = A(body) if is_expr(body, "block") else None
+    if stmts is None:
+        return
+    idx = [k for k, s in enumerate(stmts) if not is_line(s)]
+    if not idx:
+        return
+    k = idx[-1]
+    s = stmts[k]
+    if is_expr(s, "return"):
+        return
+    if is_expr(s, "if", "elseif"):
+        add_implicit_return_if(s)
+        return
+    if is_expr(s, "block", "let"):
+        add_implicit_return(s if is_expr(s, "block") else A(s)[1])
+        return
+    if is_expr(s, "macrocall"):
+        return
+    if is_value_expr(s):
+        stmts[k] = {"h": "return", "a": [s]}
+
+
+def add_implicit_return_if(n):
+    a = A(n)
+    for k in range(1, len(a)):
+        b = a[k]
+        if is_expr(b, "elseif"):
+            add_implicit_return_if(b)
+        elif is_expr(b, "if"):
+            # nested ternary in an else branch
+            add_implicit_return_if(b)
+        elif is_expr(b, "block"):
+            add_implicit_return(b)
+        elif is_value_expr(b):
+            a[k] = {"h": "block", "a": [{"h": "return", "a": [b]}]}
+
+
+def is_value_expr(s):
+    if is_sym(s, "nothing") or s is None:
+        return False
+    if is_sym(s) or is_int(s) or is_float(s) or is_str(s) or isinstance(s, bool):
+        return True
+    if not is_expr(s):
+        return False
+    h = hd(s)
+    if h == "call":
+        name = call_name(s) or ""
+        return not (name in STATEMENT_CALLS or name.endswith("!"))
+    if h in ("&&", "||"):
+        last = A(s)[1]
+        if is_expr(last, "return", "break", "continue") or call_name(last) in ("error", "throw"):
+            return False
+        return True
+    return h in ("tuple", "ref", ".", "vect", "comparison", "vcat", "hcat", "comprehension",
+                 "'", "string", "curly")
+
+
+def index_rank_hint(body, name):
+    """If an untyped parameter is indexed in the body, guess its rank."""
+    r = 0
+    for x in walk(body):
+        if is_expr(x, "ref") and is_sym(A(x)[0], name):
+            r = max(r, len(A(x)) - 1)
+        if call_name(x) in ("length", "eachindex", "size", "sum", "maximum", "minimum") \
+                and len(A(x)) > 1 and is_sym(A(x)[1], name):
+            r = max(r, 1)
+    return r
+
+
+def used_as_index(body, name):
+    """True if variable name (or an element of it) is used as an array index
+    or a loop bound: then it is an integer."""
+    def mentions(e):
+        # name or name[...] at the top of an integer-ish expression
+        if is_sym(e, name):
+            return True
+        if is_expr(e, "ref") and is_sym(A(e)[0], name):
+            return True
+        if is_expr(e, "call") and call_name(e) in ("+", "-", ":", "min", "max"):
+            return any(mentions(a) for a in A(e)[1:])
+        return False
+    for x in walk(body):
+        if is_expr(x, "ref"):
+            if any(mentions(i) for i in A(x)[1:]):
+                return True
+        if is_expr(x, "for"):
+            spec = A(x)[0]
+            specs = real_stmts(spec) if is_expr(spec, "block") else [spec]
+            for sp in specs:
+                if is_expr(sp, "=") and call_name(A(sp)[1]) == ":":
+                    if any(mentions(a) for a in A(A(sp)[1])[1:]):
+                        return True
+    return False
+
+
+def lhs_base(n):
+    """Base symbol of an assignment target and whether it mutates (vs rebinds)."""
+    if is_sym(n):
+        return n["s"], False
+    if is_expr(n, "ref", "."):
+        b, _ = lhs_base(A(n)[0])
+        return b, True
+    if is_expr(n, "::"):
+        return lhs_base(A(n)[0])
+    return None, False
+
+
+def mutation_info(body, tr):
+    mutated, rebound, grown = set(), set(), set()
+    for x in walk(body):
+        h = hd(x)
+        if h in ("=", "+=", "-=", "*=", "/=", "^=", "÷="):
+            targets = A(A(x)[0]) if is_expr(A(x)[0], "tuple") else [A(x)[0]]
+            for t in targets:
+                b, mut = lhs_base(t)
+                if b:
+                    (mutated if mut else rebound).add(b)
+        elif h and h.startswith(".") and h.endswith("=") and len(h) >= 2:
+            b, _ = lhs_base(A(x)[0])
+            if b:
+                mutated.add(b)
+        elif h == "call":
+            name = call_name(x) or ""
+            pos, _ = split_call_args(x)
+            if name in tr.procs:
+                for m in tr.procs[name]:
+                    prms = [p for p in m.params if not p.keyword]
+                    for k, a in enumerate(pos):
+                        if k < len(prms) and m.intents.get(prms[k].jname) == "inout":
+                            b, _ = lhs_base(a)
+                            if b:
+                                mutated.add(b)
+                        if k < len(prms) and prms[k].jname in m.grown:
+                            b, _ = lhs_base(a)
+                            if b:
+                                grown.add(b)
+            elif name.endswith("!") and name not in OPS and name != ".!" and pos:
+                b, _ = lhs_base(pos[0])
+                if b:
+                    mutated.add(b)
+                    if name in GROWING_BUILTINS:
+                        grown.add(b)
+            if name in ("mul!",) and pos:
+                b, _ = lhs_base(pos[0])
+                if b:
+                    mutated.add(b)
+    return mutated, rebound, grown
+
+
+def rename_in_lines(lines, old, new):
+    pat = re.compile(rf"(?<![%\w]){re.escape(old)}(?!\w)", re.IGNORECASE)
+    out = []
+    for ln in lines:
+        if ln.lstrip().startswith("!"):
+            out.append(ln)
+            continue
+        out.append(replace_outside_strings(ln, pat, new))
+    return out
+
+
+def replace_outside_strings(line, pat, new):
+    parts = re.split(r'("(?:[^"]|"")*"|\'(?:[^\']|\'\')*\')', line)
+    for k in range(0, len(parts), 2):
+        parts[k] = pat.sub(new, parts[k])
+    return "".join(parts)
+
+
+def wrap_call(head, args, paren_args=True, single=False):
+    if paren_args:
+        return f"{head}({', '.join(args)})"
+    return f"{head} {', '.join(args)}"
+
+
+def wrap_list(codes):
+    return "[" + ", ".join(codes) + "]"
+
+
+def wrap_line(line, width=100):
+    """Split a long Fortran line with & continuations, outside strings."""
+    if len(line) <= width:
+        return [line]
+    indent = len(line) - len(line.lstrip())
+    pieces = []
+    cur = ""
+    in_str = None
+    last_break = -1
+    out = []
+    i = 0
+    s = line
+    start = 0
+    while len(s) - start > width:
+        # find a break point (after ", ") before width, not inside a string
+        in_str = None
+        best = -1
+        for k in range(start, min(len(s), start + width)):
+            c = s[k]
+            if in_str:
+                if c == in_str:
+                    in_str = None
+            elif c in "\"'":
+                in_str = c
+            elif c == "," and k + 1 < len(s) and s[k + 1] == " ":
+                best = k + 1
+            elif c == " " and k > start + indent + 10 and s[k - 1] in "+-*/" and best < 0:
+                best = k
+        if best <= start + indent:
+            break
+        out.append(s[start:best].rstrip() + " &")
+        start = best
+        s = s[:start] + " " * (indent + 3) + s[start:].lstrip()
+    out.append(s[start:])
+    return out
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Partial Julia to Fortran translator")
+    ap.add_argument("source", help="Julia source file")
+    ap.add_argument("-o", "--output", help="Fortran output file (default: <source>.f90)")
+    ap.add_argument("--julia", help="path to the julia executable")
+    ap.add_argument("--stdout", action="store_true", help="write the Fortran code to stdout")
+    ap.add_argument("--debug", action="store_true", help="stop at the first internal error")
+    args = ap.parse_args(argv)
+    julia = find_julia(args.julia)
+    tr = Translator(julia, Path(args.source))
+    tr.debug = args.debug
+    code = tr.translate()
+    if args.stdout:
+        sys.stdout.write(code)
+    else:
+        out = Path(args.output) if args.output else Path(args.source).with_suffix(".f90")
+        out.write_text(code, encoding="utf-8")
+        print(f"wrote {out} ({tr.n_todo} TODO marks)", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
