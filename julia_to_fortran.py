@@ -42,6 +42,27 @@ def find_julia(opt=None):
     raise SystemExit("cannot find julia: use --julia or set the JULIA environment variable")
 
 
+def infer_types(julia, script):
+    """Run script in Julia (jl_infer_types.jl) and return the concrete types
+    of the methods it called: {function name: [entries]}."""
+    cmd = [julia, "--startup-file=no", "--history-file=no",
+           str(HERE / "jl_infer_types.jl"), str(script)]
+    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
+    if r.returncode != 0:
+        raise SystemExit(f"julia failed to run {script} for type inference:\n{r.stderr}")
+    out = {}
+    for e in json.loads(r.stdout):
+        name = e["name"]
+        m = re.fullmatch(r"#(.+)#\d+", name)   # body of a function with keyword arguments
+        if m:
+            name = m.group(1)
+            e["kwbody"] = True
+        elif name.startswith("#"):
+            continue
+        out.setdefault(name, []).append(e)
+    return out
+
+
 def dump_ast(julia, path):
     cmd = [julia, "--startup-file=no", "--history-file=no",
            str(HERE / "jl_dump_ast.jl"), str(path)]
@@ -603,14 +624,17 @@ class Ctx:
         return self.unique(base)
 
     def var(self, jname, ty=None, role="local"):
+        inferred = getattr(self.proc, "inferred_locals", {}).get(jname) if self.proc else None
         v = self.vars.get(jname)
         if v is None:
             if ty is None and self.proc is not None:
                 ty = self.proc.local_tys.get(jname)
+            if inferred is not None and role not in ("param", "assoc"):
+                ty = inferred    # Julia's own inference (--infer) decides
             v = Var(jname, self.fname_for(jname), ty or UNK, role)
             self.vars[jname] = v
             self.order.append(jname)
-        elif ty is not None:
+        elif ty is not None and not (inferred is not None and v.role not in ("param", "assoc")):
             v.ty = unify(v.ty, ty)
         return v
 
@@ -757,6 +781,7 @@ class Translator:
         self.families = {}       # julia function name -> Family
         self.type_aliases = {}   # julia name -> type expression (const T = Float64)
         self.lambda_procs = {}   # id of an anonymous function node -> Proc made from it
+        self.inferred = {}       # function name -> entries from jl_infer_types.jl (--infer)
         self.enums = {}          # enum type name -> [value names]
         self.consts = {}         # julia name -> (fname, node, file, line)
         self.module_name = None
@@ -1209,6 +1234,81 @@ class Translator:
             for p in methods:
                 self.setup_proc(p)
 
+    def ty_from_info(self, d):
+        """Ty for a type description from jl_infer_types.jl, or None."""
+        if not d:
+            return None
+        k, name = d.get("k"), d.get("name", "")
+        if k == "real":
+            return REAL
+        if k == "integer":
+            return INT
+        if k == "logical":
+            return LOG
+        if k == "complex":
+            return CPLX
+        if k == "string":
+            return STR
+        if k == "array":
+            el = self.ty_from_info(d.get("elem"))
+            if el is None or el.rank:
+                return None
+            return el.r(d.get("rank", 1))
+        if k == "struct":
+            if name in self.structs:
+                return Ty("derived", 0, self.structs[name].fname)
+            if name == "SparseMatrixCSC":
+                self.uses_sparse = True
+                return Ty("derived", 0, "sparse_csc")
+            return None
+        if k == "abstract":
+            if name in self.abstracts:
+                return Ty("derived", 0, self.abstracts[name].fname, poly=True)
+            if name in FLOAT_NAMES:
+                return REAL
+            if name in INT_NAMES:
+                return INT
+            return None
+        if k == "function":
+            fn = name.lstrip("#")
+            if fn in self.procs:
+                return Ty("function", 0, self.procs[fn][0].fname)
+        return None
+
+    def apply_inferred(self, p):
+        """Use the types Julia inferred (--infer) for p's untyped arguments
+        and for its local variables."""
+        entries = self.inferred.get(p.jname, [])
+        if not entries:
+            return
+        same_line = [e for e in entries if e["line"] == p.line]
+        entries = same_line or entries
+        pnames = {q.jname for q in p.params}
+
+        def best(tys):
+            # concrete types win over abstract ones (a call with a lambda gives Function)
+            out = None
+            for t in tys:
+                if t is not None:
+                    out = unify(out, t)
+            return out
+        for prm in p.params:
+            if prm.declared and prm.ty is not None and prm.ty.base != "type":
+                continue
+            tys = [self.ty_from_info(a[1]) for e in entries for a in e["args"] if a[0] == prm.jname]
+            t = best(tys)
+            if t is not None:
+                prm.ty, prm.declared = t, True
+        p.inferred_locals = {}
+        for e in entries:
+            for nm, d in e.get("locals", []):
+                if nm in pnames:
+                    continue
+                t = self.ty_from_info(d)
+                if t is not None:
+                    p.inferred_locals[nm] = unify(p.inferred_locals.get(nm), t)
+        p.local_tys.update(p.inferred_locals)
+
     def setup_proc(self, p):
         for prm in p.params:
             t = self.type_of_typenode(prm.tynode, p.where)
@@ -1216,6 +1316,8 @@ class Translator:
                 prm.ty, prm.declared = t, True
             elif t is not None and t.base == "type":
                 prm.ty, prm.declared = Ty("type"), True
+        if self.inferred:
+            self.apply_inferred(p)
         add_implicit_return(p.body, top=True)
         rets = [r for r in walk(p.body) if is_expr(r, "return")]
         vals = [A(r)[0] if A(r) else None for r in rets]
@@ -3638,7 +3740,12 @@ class Translator:
 
     def typed_const(self, ctx, pos, v):
         where = ctx.proc.where if ctx.proc else {}
-        if pos and self.is_type_node(pos[0], where):
+        if pos and call_name(pos[0]) == "eltype" and len(A(pos[0])) == 2:
+            # zero(eltype(x))
+            t = self.expr(ctx, A(pos[0])[1]).ty.elem()
+            if not t.known:
+                t = REAL
+        elif pos and self.is_type_node(pos[0], where):
             t = self.type_of_typenode(pos[0], where) or REAL
         else:
             e = self.expr(ctx, pos[0]) if pos else E("0", REAL)
@@ -4667,12 +4774,18 @@ def main(argv=None):
                          "main file's folder, or a file name); may be repeated")
     ap.add_argument("--exclude", action="append", default=[], metavar="GLOB",
                     help="skip included files matching GLOB; may be repeated")
+    ap.add_argument("--infer", nargs="?", const="", metavar="SCRIPT",
+                    help="run SCRIPT (default: the source file itself) in Julia and use the "
+                         "concrete types Julia inferred for the methods it called; this "
+                         "executes the code")
     args = ap.parse_args(argv)
     julia = find_julia(args.julia)
     tr = Translator(julia, Path(args.source))
     tr.debug = args.debug
     tr.only = args.only
     tr.exclude = args.exclude
+    if args.infer is not None:
+        tr.inferred = infer_types(julia, args.infer or args.source)
     code = tr.translate()
     if args.stdout:
         sys.stdout.write(code)

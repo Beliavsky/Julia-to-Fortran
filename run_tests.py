@@ -11,7 +11,10 @@ For every examples/*.jl (or the files named on the command line):
      not compared, only the numbers in order; true/false are compared as
      T/F).
 
-Usage: python run_tests.py [--fc gfortran] [--keep-going] [file.jl ...]
+Usage: python run_tests.py [--fc gfortran] [--infer] [file.jl ...]
+
+With --infer each example is also translated using the types Julia inferred
+when running it (julia_to_fortran.py --infer).
 """
 
 import argparse
@@ -48,14 +51,16 @@ def same(a, b, rtol=1e-9, atol=1e-12):
     return abs(a - b) <= atol + rtol * max(abs(a), abs(b))
 
 
-def run_one(jl, julia, fc, build):
-    name = jl.stem
+def run_one(jl, julia, fc, build, infer=False):
+    name = jl.stem + ("_inferred" if infer else "")
     r = subprocess.run([julia, "--startup-file=no", "--history-file=no", str(jl)],
                        capture_output=True, text=True, encoding="utf-8")
     if r.returncode:
         return False, f"julia failed:\n{r.stderr}"
     jout = r.stdout
     tr = j2f.Translator(julia, jl)
+    if infer:
+        tr.inferred = j2f.infer_types(julia, jl)
     code = tr.translate()
     f90 = build / f"{name}.f90"
     f90.write_text(code, encoding="utf-8")
@@ -89,18 +94,22 @@ def main():
     ap.add_argument("files", nargs="*")
     ap.add_argument("--fc", default="gfortran")
     ap.add_argument("--julia")
+    ap.add_argument("--infer", action="store_true",
+                    help="also use Julia's type inference (runs each example for it)")
     args = ap.parse_args()
     julia = j2f.find_julia(args.julia)
     build = HERE / "build"
     build.mkdir(exist_ok=True)
     files = [Path(f) for f in args.files] or sorted((HERE / "examples").glob("*.jl"))
-    n_ok = 0
+    n_ok = n = 0
     for jl in files:
-        ok, msg = run_one(jl.resolve(), julia, args.fc, build)
-        n_ok += ok
-        print(f"{'PASS' if ok else 'FAIL'} {jl.name}: {msg}")
-    print(f"{n_ok}/{len(files)} passed")
-    return 0 if n_ok == len(files) else 1
+        for infer in ([False, True] if args.infer else [False]):
+            ok, msg = run_one(jl.resolve(), julia, args.fc, build, infer)
+            n_ok += ok
+            n += 1
+            print(f"{'PASS' if ok else 'FAIL'} {jl.name}{' (--infer)' if infer else ''}: {msg}")
+    print(f"{n_ok}/{n} passed")
+    return 0 if n_ok == n else 1
 
 
 if __name__ == "__main__":
