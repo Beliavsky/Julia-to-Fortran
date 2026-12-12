@@ -94,6 +94,16 @@ println(findall(x .> 100.0), " ", findfirst(x .> 100.0))
 println(cumprod([1.0, 2.0, 3.0]))
 println(vec(hcat([1.0, 2.0], [3.0, 4.0])))
 println(vec(kron([1.0 2.0], [1.0, 1.0])))
+# concatenation of matrices, solves with several right-hand sides, triu/tril
+B2 = [1.0 2.0; 3.0 4.0]
+C2 = [5.0 6.0; 7.0 8.0]
+println(vec([B2 C2]), " ", vec([B2; C2]), " ", vec([B2 C2; C2 B2]))
+println(vec(hcat(B2, [9.0, 10.0])), " ", vec(vcat(B2, C2, B2)))
+println(vec(A \ [1.0 0.0; 2.0 1.0; 3.0 0.5]))
+println(vec(triu(A)), " ", vec(tril(A, -1)), " ", vec(triu(A, 1)))
+T2 = copy(A)
+tril!(T2)
+println(vec(T2))
 blk = Blocks([1:2, 3:5])
 zz = [1.0, 2.0, 3.0, 4.0, 5.0]
 println(block_sums!(blk, zz), " ", zz, " ", length(blk.rngs[2]), " ", last(blk.rngs[1]))

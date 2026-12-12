@@ -92,9 +92,12 @@ helpers use default integers throughout.
 * `zeros`, `ones`, `fill`, `similar`, `x = []` then `push!`, `pop!`,
   `insert!`, `deleteat!`, `resize!`, `empty!`, `sort`, `sort!`, `sortperm`,
   `findall`, `findfirst`, `cumsum`, `cumprod`, `hcat`, ...
-* dense linear algebra `A \ b`, `inv`, `det`, `tr`, `diag`, `Diagonal`,
-  `kron`, `I`, `cholesky(A).L` via small self-contained helpers (no LAPACK
-  needed; each says which LAPACK routine to use instead)
+* concatenation of matrices: `[A B]`, `[A; B]`, `[A B; C D]`, `hcat`, `vcat`
+  (vectors count as columns)
+* dense linear algebra `A \ b` and `A \ B`, `inv`, `det`, `tr`, `diag`,
+  `Diagonal`, `kron`, `I`, `cholesky(A).L`, `triu`, `tril`, `triu!`, `tril!`
+  via small self-contained helpers (no LAPACK needed; each says which LAPACK
+  routine to use instead)
 * sparse `sparse(I, J, V, m, n)`, `spzeros`, `A*x`, `A'*x`, `A[i, j]`, `triu`,
   `tril`, `Matrix(A)`
 

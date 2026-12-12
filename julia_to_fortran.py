@@ -2712,6 +2712,12 @@ class Translator:
             return
         if name == "sizehint!":
             return
+        if name in ("triu!", "tril!") and pos:
+            a = self.expr(ctx, pos[0])
+            r = self.band(ctx, pos, name == "triu!")
+            if r is not None:
+                ctx.emit(f"{a.code} = {r.code}")
+            return
         if name == "sort!" and pos:
             a = self.expr(ctx, pos[0])
             p = self.f_sortperm(ctx, pos, kw)
@@ -3239,6 +3245,28 @@ class Translator:
             ctx.todo("vector of vectors")
         return E(wrap_list(codes), t.r(rank))
 
+    def concat(self, ctx, es, horizontal):
+        """hcat (horizontal) or vcat of matrices: vectors count as columns and
+        scalars as 1x1 matrices; joined pairwise with helper functions."""
+        base = "integer" if all(e.ty.base == "integer" for e in es) else "real"
+        sfx = "i" if base == "integer" else "r"
+        mats = []
+        for e in es:
+            if base == "real":
+                e = as_real(e)
+            if e.ty.rank == 2:
+                mats.append(e.code)
+            elif e.ty.rank == 1:
+                mats.append(f"reshape({e.code}, [size({e.code}), 1])")
+            else:
+                mats.append(f"reshape([{e.code}], [1, 1])")
+        h = f"j2f_{'h' if horizontal else 'v'}cat_{sfx}"
+        self.helpers.add(h)
+        code = mats[0]
+        for m in mats[1:]:
+            code = f"{h}({code}, {m})"
+        return E(code, Ty(base, 2))
+
     def matrix_lit(self, ctx, n):
         h, a = hd(n), A(n)
         if h.startswith("typed_"):
@@ -3254,13 +3282,13 @@ class Translator:
                     for e in es:
                         t = unify(t, e.ty.elem())
                     return E("[" + ", ".join(convert_to(e, t).code for e in es) + "]", t.r(1))
-                ctx.todo("vertical concatenation of matrices")
-                return E("j2f_todo_vcat", UNK)
+                return self.concat(ctx, es, horizontal=False)
         else:
             rows = [[self.expr(ctx, x) for x in a]]
         if any(e.ty.rank > 0 for r in rows for e in r):
-            ctx.todo("block matrix literal")
-            return E("j2f_todo_hvcat", UNK)
+            # block matrix [A B; C D]: join each row horizontally, then the rows
+            joined = [self.concat(ctx, r, horizontal=True) if len(r) > 1 else r[0] for r in rows]
+            return joined[0] if len(joined) == 1 else self.concat(ctx, joined, horizontal=False)
         nr, nc = len(rows), len(rows[0])
         if any(len(r) != nc for r in rows):
             ctx.todo("ragged matrix literal")
@@ -3779,7 +3807,10 @@ class Translator:
         if op == "\\":
             if a.ty.rank == 2 and b.ty.rank == 1:
                 self.helpers.add("j2f_solve")
-                return E(f"j2f_solve({a.code}, {b.code})", REAL.r(1))
+                return E(f"j2f_solve({as_real(a).code}, {as_real(b).code})", REAL.r(1))
+            if a.ty.rank == 2 and b.ty.rank == 2:
+                self.helpers.add("j2f_solve_m")
+                return E(f"j2f_solve_m({as_real(a).code}, {as_real(b).code})", REAL.r(2))
             if a.ty.rank == 0:
                 return E(f"{paren(b, P_MUL)} / {paren(a, P_MUL + 0.5)}", promote(a.ty, b.ty), P_MUL)
             ctx.todo("left division A \\ B: call a LAPACK solver")
@@ -4226,8 +4257,9 @@ class Translator:
                 t = unify(t, e.ty.elem())
             return E(f"reshape([{', '.join(convert_to(e, t).code for e in es)}], "
                      f"[size({es[0].code}), {len(es)}])", t.r(2))
-        ctx.todo("hcat of matrices")
-        return None
+        if not es:
+            return None
+        return self.concat(ctx, es, horizontal=True)
 
     def f_sparse(self, ctx, pos, kw):
         if len(pos) == 5:
@@ -4260,7 +4292,10 @@ class Translator:
             return self.helper_call("j2f_sparse_band",
                                     f"j2f_sparse_band({e.code}, {'.true.' if upper else '.false.'}, {k})",
                                     e.ty)
-        ctx.todo(f"{'triu' if upper else 'tril'} of a dense matrix")
+        if e.ty.rank == 2:
+            h = "j2f_triu" if upper else "j2f_tril"
+            return self.helper_call(h, f"{h}({as_real(e).code}, {k})", REAL.r(2))
+        ctx.todo(f"{'triu' if upper else 'tril'} of a value of rank {e.ty.rank}")
         return None
 
     def f_triu(self, ctx, pos, kw):
@@ -4386,6 +4421,8 @@ class Translator:
 
     def f_vcat(self, ctx, pos, kw):
         es = [self.expr(ctx, a) for a in pos]
+        if any(e.ty.rank == 2 for e in es):
+            return self.concat(ctx, es, horizontal=False)
         t = UNK
         for e in es:
             t = unify(t, e.ty.elem())

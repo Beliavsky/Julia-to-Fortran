@@ -247,6 +247,115 @@ function j2f_solve(a, b) result(x)
 end function j2f_solve
 """)
 
+helper("j2f_solve_m", """
+function j2f_solve_m(a, b) result(x)
+   ! Julia A \\ B for a square matrix A and a matrix B (one solve per column):
+   ! Gaussian elimination with partial pivoting.
+   ! For production use call LAPACK dgesv instead.
+   real(dp), intent(in) :: a(:,:), b(:,:)
+   real(dp) :: x(size(b,1), size(b,2))
+   real(dp) :: m(size(a,1), size(a,2)), t
+   integer :: i, k, p, n
+   n = size(a, 1)
+   m = a
+   x = b
+   do k = 1, n - 1
+      p = maxloc(abs(m(k:n, k)), 1) + k - 1
+      if (p /= k) then
+         m([k, p], :) = m([p, k], :)
+         x([k, p], :) = x([p, k], :)
+      end if
+      if (m(k, k) == 0.0_dp) error stop "j2f_solve_m: singular matrix"
+      do i = k + 1, n
+         t = m(i, k) / m(k, k)
+         m(i, k:n) = m(i, k:n) - t * m(k, k:n)
+         x(i, :) = x(i, :) - t * x(k, :)
+      end do
+   end do
+   do i = n, 1, -1
+      x(i, :) = (x(i, :) - matmul(m(i, i+1:n), x(i+1:n, :))) / m(i, i)
+   end do
+end function j2f_solve_m
+""")
+
+helper("j2f_hcat_r", """
+pure function j2f_hcat_r(a, b) result(c)
+   ! Julia hcat(A, B) / [A B] for real matrices with the same number of rows
+   real(dp), intent(in) :: a(:,:), b(:,:)
+   real(dp) :: c(size(a,1), size(a,2) + size(b,2))
+   c(:, 1:size(a,2)) = a
+   c(:, size(a,2)+1:) = b
+end function j2f_hcat_r
+""")
+
+helper("j2f_vcat_r", """
+pure function j2f_vcat_r(a, b) result(c)
+   ! Julia vcat(A, B) / [A; B] for real matrices with the same number of columns
+   real(dp), intent(in) :: a(:,:), b(:,:)
+   real(dp) :: c(size(a,1) + size(b,1), size(a,2))
+   c(1:size(a,1), :) = a
+   c(size(a,1)+1:, :) = b
+end function j2f_vcat_r
+""")
+
+helper("j2f_hcat_i", """
+pure function j2f_hcat_i(a, b) result(c)
+   ! Julia hcat(A, B) / [A B] for integer matrices
+   integer, intent(in) :: a(:,:), b(:,:)
+   integer :: c(size(a,1), size(a,2) + size(b,2))
+   c(:, 1:size(a,2)) = a
+   c(:, size(a,2)+1:) = b
+end function j2f_hcat_i
+""")
+
+helper("j2f_vcat_i", """
+pure function j2f_vcat_i(a, b) result(c)
+   ! Julia vcat(A, B) / [A; B] for integer matrices
+   integer, intent(in) :: a(:,:), b(:,:)
+   integer :: c(size(a,1) + size(b,1), size(a,2))
+   c(1:size(a,1), :) = a
+   c(size(a,1)+1:, :) = b
+end function j2f_vcat_i
+""")
+
+helper("j2f_triu", """
+pure function j2f_triu(a, k) result(u)
+   ! Julia triu(A, k) for a dense matrix: zero the entries below diagonal k
+   real(dp), intent(in) :: a(:,:)
+   integer, intent(in) :: k
+   real(dp) :: u(size(a,1), size(a,2))
+   integer :: i, j
+   do j = 1, size(a, 2)
+      do i = 1, size(a, 1)
+         if (j - i >= k) then
+            u(i, j) = a(i, j)
+         else
+            u(i, j) = 0.0_dp
+         end if
+      end do
+   end do
+end function j2f_triu
+""")
+
+helper("j2f_tril", """
+pure function j2f_tril(a, k) result(l)
+   ! Julia tril(A, k) for a dense matrix: zero the entries above diagonal k
+   real(dp), intent(in) :: a(:,:)
+   integer, intent(in) :: k
+   real(dp) :: l(size(a,1), size(a,2))
+   integer :: i, j
+   do j = 1, size(a, 2)
+      do i = 1, size(a, 1)
+         if (j - i <= k) then
+            l(i, j) = a(i, j)
+         else
+            l(i, j) = 0.0_dp
+         end if
+      end do
+   end do
+end function j2f_tril
+""")
+
 helper("j2f_inv", """
 function j2f_inv(a) result(ai)
    ! Julia inv(A): Gauss-Jordan elimination with partial pivoting.
