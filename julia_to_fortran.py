@@ -584,6 +584,7 @@ class Ctx:
         self.lo_line = self.line
         self.hi_line = 10 ** 9
         self.tmp_n = 0
+        self.lambdas = {}       # local function name -> (parameter names, body)
 
     # ---- variables
     def unique(self, base):
@@ -755,6 +756,7 @@ class Translator:
         self.abstracts = {}      # julia name -> Abstract
         self.families = {}       # julia function name -> Family
         self.type_aliases = {}   # julia name -> type expression (const T = Float64)
+        self.lambda_procs = {}   # id of an anonymous function node -> Proc made from it
         self.enums = {}          # enum type name -> [value names]
         self.consts = {}         # julia name -> (fname, node, file, line)
         self.module_name = None
@@ -1250,8 +1252,9 @@ class Translator:
 
     def analyze(self):
         self.setup()
-        all_procs = [p for ms in self.procs.values() for p in ms]
         for _ in range(4):
+            # (anonymous functions passed as values add procedures as they are met)
+            all_procs = [p for ms in self.procs.values() for p in ms]
             for p in all_procs:
                 for prm in p.params:
                     if prm.callsite is not None:
@@ -1507,6 +1510,15 @@ class Translator:
                     body_lines = rename_in_lines(body_lines, dname, v.fname)
             dummies.append(dname)
             ty = v.ty
+            if ty.base == "function":
+                # a procedure argument, with the interface of a procedure passed to it
+                if ty.dname:
+                    dl = f"   procedure({ty.dname}) :: {dname}"
+                else:
+                    dl = f"   ! TODO(j2f): interface of procedure argument {prm.jname}\n   external :: {dname}"
+                decls.append(dl)
+                sig.append(dl)
+                continue
             if not ty.known:
                 decls.append(f"   ! j2f: type of argument {prm.jname} not inferred, assumed real(dp)")
                 ty = REAL.r(ty.rank)
@@ -1735,6 +1747,15 @@ class Translator:
         elif h == "try":
             ctx.todo("try/catch: only the try block is translated")
             self.block(ctx, A(s)[0])
+        elif h == "function" and len(A(s)) == 2:
+            lf = local_function_parts(A(s)[0], A(s)[1])
+            if lf is not None:
+                ctx.lambdas[lf[0]] = (lf[1], lf[2])
+            else:
+                ctx.todo("local function with several statements (make it an internal "
+                         "procedure): " + ctx.source_line())
+        elif h == "do":
+            self.stmt_(ctx, do_to_call(s), is_last)
         elif h in ("function", "->"):
             ctx.todo("nested function or closure: " + ctx.source_line())
         else:
@@ -2082,7 +2103,19 @@ class Translator:
                 ctx.var(A(lhs)[0]["s"], t)
             lhs = A(lhs)[0]
         if is_function_lhs(lhs):
-            ctx.todo("local function definition: " + ctx.source_line())
+            lf = local_function_parts(lhs, rhs)
+            if lf is not None:
+                ctx.lambdas[lf[0]] = (lf[1], lf[2])   # inlined where it is called
+                return
+            ctx.todo("local function with several statements (make it an internal "
+                     "procedure): " + ctx.source_line())
+            return
+        if is_sym(lhs) and is_expr(rhs, "->"):
+            lp = lambda_parts(rhs)
+            if lp is not None:
+                ctx.lambdas[lhs["s"]] = lp
+                return
+            ctx.todo("anonymous function with several statements: " + ctx.source_line())
             return
         if is_expr(rhs, "=") and is_sym(lhs):
             # chained assignment a = b = e
@@ -2486,6 +2519,10 @@ class Translator:
         for k, e in enumerate(arg_es):
             if k < len(prms):
                 prm = prms[k]
+                if e.ty.base == "function" and e.ty.dname:
+                    if not hasattr(prm, "fvalues"):
+                        prm.fvalues = set()
+                    prm.fvalues.add(e.ty.dname)
                 if prm.callsite is None or not prm.callsite.known:
                     prm.callsite = e.ty
                 else:
@@ -2688,7 +2725,10 @@ class Translator:
             a = A(n)
             parts = []
             for k in range(0, len(a) - 2, 2):
-                parts.append(self.binop(ctx, a[k + 1]["s"], a[k], a[k + 2]))
+                op = a[k + 1]["s"]
+                if op.startswith(".") and op[1:] in OPS:
+                    op = op[1:]
+                parts.append(self.binop(ctx, op, a[k], a[k + 2], dotted=True))
             if len(parts) == 1:
                 return parts[0]
             return E(" .and. ".join(paren(p, P_AND + 0.5) for p in parts), LOG, P_AND)
@@ -2733,6 +2773,10 @@ class Translator:
         if h == "=":
             ctx.todo("assignment used as a value")
             return self.expr(ctx, A(n)[1])
+        if h == "->":
+            return self.lambda_value(ctx, n)
+        if h == "do":
+            return self.expr(ctx, do_to_call(n))
         ctx.todo(f"unsupported expression ({h}): {jstr(n)}")
         return E(f"j2f_todo_{h}", UNK)
 
@@ -2773,7 +2817,7 @@ class Translator:
         if ctx.proc is not None and s in ctx.proc.where:
             return E(s, Ty("type"))
         if s in self.procs:
-            return E(self.procs[s][0].fname, Ty("function"))
+            return E(self.procs[s][0].fname, Ty("function", 0, self.procs[s][0].fname))
         if s in FLOAT_NAMES or s in INT_NAMES or s in self.structs:
             return E(s, Ty("type"))
         if ctx.proc is not None and s in ctx.proc.local_tys:
@@ -2991,6 +3035,25 @@ class Translator:
         if name is None:
             ctx.todo("call of a computed function " + jstr(fn))
             return E("j2f_todo_call", UNK)
+        if name in ctx.lambdas and is_sym(fn):
+            return self.inline_call(ctx, name, pos)
+        if name in ctx.vars and ctx.vars[name].ty.base == "function" and is_sym(fn):
+            # call through a procedure argument
+            v = ctx.vars[name]
+            target = self.proc_by_fname(v.ty.dname)
+            es = [self.expr(ctx, a) for a in pos]
+            # this call is a call site of every function passed for this argument
+            prm = next((q for q in ctx.proc.params if q.jname == name), None) if ctx.proc else None
+            for fn_name in (getattr(prm, "fvalues", None) or {v.ty.dname}):
+                tp = self.proc_by_fname(fn_name)
+                if tp is not None:
+                    self.call_args(ctx, tp, pos, [], es)
+            rt = target.ret_ty if target is not None else UNK
+            return E(f"{v.fname}({', '.join(e.code for e in es)})", rt)
+        if name in HOF_NAMES and pos:
+            r = self.hof(ctx, name, pos, kw)
+            if r is not None:
+                return r
         if name in OPS or (name.startswith(".") and name[1:] in OPS):
             op = name[1:] if name.startswith(".") and name[1:] in OPS else name
             return self.operator(ctx, op, pos, dotted=name.startswith("."))
@@ -3032,6 +3095,106 @@ class Translator:
         es = [self.expr(ctx, a) for a in pos]
         ctx.todo(f"unknown function {name}")
         return E(f"{translit(name)}({', '.join(e.code for e in es)})", UNK)
+
+    def proc_by_fname(self, fname):
+        for ms in self.procs.values():
+            for m in ms:
+                if m.fname == fname:
+                    return m
+        return None
+
+    def inline_call(self, ctx, name, pos):
+        """Call of a local one-expression function: substitute the arguments
+        into its body (a closure's captured variables are in scope here)."""
+        ps, body = ctx.lambdas[name]
+        if len(ps) != len(pos):
+            ctx.todo(f"local function {name} called with {len(pos)} arguments")
+        depth = getattr(ctx, "inline_depth", 0)
+        if depth > 20:
+            ctx.todo(f"recursive local function {name}")
+            return E("j2f_todo_recursion", UNK)
+        ctx.inline_depth = depth + 1
+        try:
+            return self.expr(ctx, {"h": "block", "a": [substitute(body, dict(zip(ps, pos)))]})
+        finally:
+            ctx.inline_depth = depth
+
+    def as_lambda(self, ctx, n):
+        """(parameter names, body) for an anonymous function, a local
+        function, or the name of a function, else None."""
+        lp = lambda_parts(n)
+        if lp is not None:
+            return lp
+        if is_sym(n) and n["s"] in ctx.lambdas:
+            return ctx.lambdas[n["s"]]
+        if is_sym(n) and n["s"] not in ctx.vars:
+            s = n["s"]
+            if s in self.procs or s in ELEMENTAL_MATH or hasattr(self, "f_" + s):
+                return ["#x"], {"h": "call", "a": [n, {"s": "#x"}]}
+        return None
+
+    def hof(self, ctx, name, pos, kw):
+        """count/sum/map/filter/findall/... with a function argument: apply the
+        function's body to whole arrays with elementwise operations."""
+        lam = self.as_lambda(ctx, pos[0])
+        if lam is None or len(pos) < 2:
+            return None
+        ps, body = lam
+        arrays = pos[1:]
+        if len(arrays) != len(ps):
+            return None
+        mapped = dotify(substitute(body, dict(zip(ps, arrays))))
+        m = self.expr(ctx, mapped)
+        arr = self.expr(ctx, arrays[0])
+        if kw:
+            ctx.todo(f"{name} with keyword arguments")
+        if name == "map":
+            return E(m.code, m.ty.r(max(1, m.ty.rank)), m.prec)
+        if name in HOF_REDUCE:
+            f = HOF_REDUCE[name]
+            ty = INT if name == "count" else (LOG if name in ("any", "all") else m.ty.elem())
+            return E(f"{f}({m.code})", ty)
+        if name == "filter":
+            return E(f"pack({arr.code}, {m.code})", arr.ty)
+        if name == "findall":
+            self.helpers.add("j2f_range")
+            return E(f"pack(j2f_range(1, size({arr.code})), {m.code})", INT.r(1))
+        if name in ("findfirst", "findlast"):
+            # Julia gives nothing when no element matches; findloc gives 0
+            back = ", back=.true." if name == "findlast" else ""
+            return E(f"findloc({m.code}, .true., 1{back})", INT)
+        return None
+
+    def lambda_value(self, ctx, n):
+        """An anonymous function used as a value (passed to a procedure): a
+        module function made from it, if it captures no local variables."""
+        lp = lambda_parts(n)
+        if lp is None:
+            ctx.todo("anonymous function with several statements")
+            return E("j2f_todo_lambda", UNK)
+        ps, body = lp
+        key = id(n)
+        p = self.lambda_procs.get(key)
+        if p is None:
+            k = len(self.lambda_procs) + 1
+            jn = f"lambda_{k}"
+            while jn.lower() in self.global_lower:
+                k += 1
+                jn = f"lambda_{k}"
+            params = [Param(x, None) for x in ps]
+            blk = {"h": "block", "a": [{"ln": ctx.line}, {"h": "return", "a": [body]}]}
+            p = Proc(jn, params, blk, {}, ctx.line, ctx.file)
+            p.fname = jn
+            self.global_lower.add(jn.lower())
+            self.setup_proc(p)
+            self.procs[jn] = [p]
+            self.items.append(("proc", p, ctx.file, ctx.line))
+            self.lambda_procs[key] = p
+        captured = [s for s in free_symbols(body, set(ps)) if s in ctx.vars]
+        if captured:
+            ctx.todo(f"anonymous function captures {', '.join(captured)}: pass them as "
+                     f"arguments or make it an internal procedure")
+        return E(p.fname, Ty("function", 0, p.fname))
 
     def construct(self, ctx, st, pos, kw):
         """Name(args): a constructor function of the struct if one fits the
@@ -4026,6 +4189,126 @@ def needs_short_circuit(n):
                 or field_access(x) for x in walk(b))
     tests_nothing = any(is_sym(x, "nothing") or call_name(x) == "isnothing" for x in walk(a))
     return risky or tests_nothing
+
+
+def lambda_parts(n):
+    """(parameter names, body expression) of an anonymous function whose body
+    is a single expression, else None."""
+    if not is_expr(n, "->"):
+        return None
+    ps, body = A(n)
+    if is_sym(ps):
+        names = [ps["s"]]
+    elif is_expr(ps, "tuple") and all(is_sym(p) for p in A(ps)):
+        names = [p["s"] for p in A(ps)]
+    else:
+        return None
+    rs = real_stmts(body) if is_expr(body, "block") else [body]
+    if len(rs) != 1:
+        return None
+    e = rs[0]
+    if is_expr(e, "return"):
+        e = A(e)[0] if A(e) else None
+    if e is None or is_expr(e, "=", "for", "while", "local", "global"):
+        return None
+    return names, e
+
+
+def local_function_parts(lhs, rhs):
+    """g(x) = expr, or function g(x) return expr end, inside a function:
+    (name, parameter names, body expression) if the body is one expression."""
+    if not is_expr(lhs, "call") or not is_sym(A(lhs)[0]):
+        return None
+    ps = A(lhs)[1:]
+    names = []
+    for p in ps:
+        if is_sym(p):
+            names.append(p["s"])
+        elif is_expr(p, "::") and is_sym(A(p)[0]):
+            names.append(A(p)[0]["s"])
+        else:
+            return None
+    lp = lambda_parts({"h": "->", "a": [{"h": "tuple", "a": [{"s": n} for n in names]}, rhs]})
+    if lp is None:
+        return None
+    return A(lhs)[0]["s"], lp[0], lp[1]
+
+
+def substitute(n, mapping):
+    """Copy of tree n with symbols replaced by the nodes in mapping."""
+    if is_sym(n):
+        return mapping.get(n["s"], n)
+    if is_expr(n):
+        if hd(n) == "->":
+            return n
+        return {"h": hd(n), "a": [substitute(a, mapping) for a in A(n)]}
+    if isinstance(n, dict) and "q" in n:
+        return n
+    return n
+
+
+ELEMENTWISE_OPS = {"+", "-", "*", "/", "^", "<", ">", "<=", ">=", "==", "!=", "≤", "≥", "≠",
+                   "!", "&", "|", "÷", "%", "===", "!=="}
+
+
+def dotify(n):
+    """Make an expression elementwise, as if written with Julia's dot syntax:
+    used when a function body is applied to whole arrays."""
+    if not is_expr(n):
+        return n
+    h, a = hd(n), A(n)
+    if h == "call":
+        f = a[0]
+        args = [dotify(x) for x in a[1:]]
+        name = qname(f)
+        if name in ELEMENTWISE_OPS:
+            op = {"===": "==", "!==": "!="}.get(name, name)
+            return {"h": "call", "a": [{"s": "." + op}] + args}
+        if name is not None and name.startswith(".") and name[1:] in ELEMENTWISE_OPS:
+            return {"h": "call", "a": [f] + args}
+        if name in OPS:
+            return {"h": "call", "a": [f] + args}
+        return {"h": ".", "a": [f, {"h": "tuple", "a": args}]}
+    if h in ("&&", "||"):
+        return {"h": "call", "a": [{"s": ".&" if h == "&&" else ".|"}] + [dotify(x) for x in a]}
+    if h == "if" and len(a) == 3:
+        return {"h": "call", "a": [{"s": "ifelse"}] + [dotify(x) for x in a]}
+    if h == "comparison":
+        out = []
+        for k, x in enumerate(a):
+            if k % 2 == 1 and is_sym(x) and x["s"] in ELEMENTWISE_OPS:
+                out.append({"s": "." + x["s"]})
+            else:
+                out.append(dotify(x))
+        return {"h": "comparison", "a": out}
+    if h == "block":
+        rs = real_stmts(n)
+        if len(rs) == 1:
+            return dotify(rs[0])
+    if h in ("ref", "."):
+        return n
+    return {"h": h, "a": [dotify(x) for x in a]}
+
+
+def do_to_call(n):
+    """f(args) do x ... end  ->  f(x -> ..., args)"""
+    c, lam = A(n)
+    if not is_expr(c, "call"):
+        return c
+    return {"h": "call", "a": [A(c)[0], lam] + A(c)[1:]}
+
+
+HOF_REDUCE = {"sum": "sum", "prod": "product", "maximum": "maxval", "minimum": "minval",
+              "any": "any", "all": "all", "count": "count"}
+HOF_NAMES = set(HOF_REDUCE) | {"map", "filter", "findall", "findfirst", "findlast"}
+
+
+def free_symbols(n, bound):
+    out = set()
+    for x in walk(n):
+        if is_sym(x) and x["s"] not in bound:
+            out.add(x["s"])
+    return out
 
 
 def is_new_call(n):
