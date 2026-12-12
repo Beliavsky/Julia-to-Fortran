@@ -4,8 +4,7 @@ A partial Julia to Fortran translator written in Python. It is meant as an aid
 for manual translation of numerical Julia packages (such as
 [QDLDL.jl](https://github.com/osqp/QDLDL.jl) and
 [Clarabel.jl](https://github.com/oxfordcontrol/Clarabel.jl)) to modern
-Fortran: it translates the routine parts (loops, arithmetic, indexing,
-broadcasting, structs, argument handling) and marks everything else with
+Fortran: it translates the routine parts and marks everything else with
 `! TODO(j2f): ...` comments, keeping the original comments in place.
 
 ## How it works
@@ -13,12 +12,14 @@ broadcasting, structs, argument handling) and marks everything else with
 Julia does the parsing. `jl_dump_ast.jl` runs `Meta.parseall` on a source file
 and prints Julia's own syntax tree (`Expr`) as JSON, with comments recovered by
 the JuliaSyntax tokenizer. `julia_to_fortran.py` reads that tree and writes
-Fortran 2008. Nothing in the translated code is executed during translation.
+Fortran 2008. Nothing in the translated code is executed during translation
+(unless you ask for `--infer`).
 
 ```
 python julia_to_fortran.py file.jl            # writes file.f90
 python julia_to_fortran.py file.jl -o out.f90
 python julia_to_fortran.py file.jl --stdout
+python julia_to_fortran.py Pkg/src/Pkg.jl --exclude "MOI_wrapper/*" --split outdir
 ```
 
 Julia is found from `--julia`, the `JULIA` environment variable, `julia` on the
@@ -29,36 +30,92 @@ Top-level definitions go into a module; top-level statements go into a main
 program that uses it, so a script with a test driver translates into a program
 that can be compiled and run.
 
+### Options
+
+| option | effect |
+|---|---|
+| `--only GLOB`, `--exclude GLOB` | translate only / skip included files matching GLOB (relative to the main file's folder, or a file name). A file not matching `--only` is still followed for its own `include`s. |
+| `--split DIR` | write one Fortran file per Julia file: a module with the types, constants, helpers and interfaces of all procedures, plus a submodule per Julia file with its procedure bodies (and `main.f90`). Files that call each other then need no circular `use`. |
+| `--infer [SCRIPT]` | run SCRIPT (default: the source itself) in Julia and use the concrete types Julia inferred for the methods it called (see below). **This executes the code.** |
+| `--real-kind single\|double\|quad` | kind of `real(dp)`; Julia's `Float64` is `double` |
+| `--debug` | stop at the first internal error instead of writing a TODO |
+
+For 64-bit default integers (Julia's `Int`), compile with
+`-fdefault-integer-8` (gfortran) or `-i8` (Intel); the generated code and
+helpers use default integers throughout.
+
 ## What is translated
 
-* functions, including one-line `f(x) = ...` definitions and implicit returns
+**Procedures and control flow**
+* functions, one-line `f(x) = ...` definitions, implicit returns
 * `for` loops over ranges (`a:b`, `a:s:b`, `eachindex`, `axes`, `reverse`,
-  `nzrange`), over array elements, `enumerate` and `zip`; `while`, `break`,
-  `continue`; `if`/`elseif`/`else`; `c ? a : b`; `cond && stmt`
-* `&&` and `||` conditions that index arrays or call functions are evaluated in
-  steps, because Fortran's `.and.` and `.or.` do not short-circuit
-* scalar and array arithmetic, broadcasting (`.+`, `.*=`, `f.(x)`, `@.`),
-  `x' * y`, matrix products (`matmul`), indexing with `end`, ranges, masks,
-  `view`
+  `nzrange`, stored ranges), over array elements, `enumerate`, `zip`; `while`,
+  `break`, `continue`, `if`/`elseif`/`else`, `cond && stmt`, `@goto`/`@label`
+* `&&`/`||` conditions that index arrays or call functions are evaluated in
+  steps, since Fortran's `.and.`/`.or.` do not short-circuit; likewise
+  `c ? a : b` inside an expression evaluates only the branch taken
 * mutating `f!` functions become subroutines with `intent(inout)` arguments;
-  functions returning tuples become subroutines with `intent(out)` arguments,
-  and `a, b = f(x)` becomes `call f(x, a, b)`
-* keyword and default arguments become `optional` arguments; an argument whose
-  default is `nothing` becomes optional, and `x === nothing` becomes
-  `.not. present(x)`
-* `struct` / `mutable struct` become derived types (named `<Name>_t`);
-  `SparseMatrixCSC` becomes a `sparse_csc` derived type
-* methods with the same name become specific procedures under a generic
-  interface
+  functions returning tuples become subroutines with `intent(out)` arguments
+* keyword and default arguments become `optional` arguments; an argument
+  defaulting to `nothing` is tested with `present()`
+* `try`/`catch`/`finally`: the try block runs as written; Fortran has no
+  exceptions, so the catch block is kept for review in a block that never runs
+
+**Types**
+* `struct`/`mutable struct` become derived types `<Name>_t`; inner and outer
+  constructors become functions (`new(...)` sets the fields); `@kwdef`
+  defaults become component default values and keyword calls use the
+  structure constructor's keywords
+* `abstract type` becomes an abstract derived type and `struct S <: A`
+  extends it; methods of one function that dispatch on the first argument
+  within a type hierarchy become **type-bound procedures** (with a default
+  at the root that stops with an error when no method for the abstract type
+  exists), called as `x%f(...)`
+* `Vector{AbstractType}` becomes an array of box types holding
+  `class(...), allocatable` values; `if x isa T ... elseif x isa U` becomes
+  `select type`
+* `@enum` values become integer constants; `const T = Float64` is a type alias
+* `Union{Nothing, X}` fields stored as allocatable are tested with
+  `allocated()` and set to `nothing` by deallocating
 * type parameters (`where {T<:AbstractFloat}`) map to `real(dp)`, integer type
-  parameters to `integer`
-* many Base and LinearAlgebra functions: `zeros`, `ones`, `fill`, `similar`,
-  `length`, `size`, `sum`, `maximum`, `dot`, `norm`, `abs2`, `sign`, `mod`,
-  `div`, `zero(T)`, `eps(T)`, `floatmax(T)`, `copyto!`, `fill!`, `push!`,
-  `mul!`, `println`, `@printf`, `@assert`, `error`, ...
-* Unicode names are transliterated (`αmax` becomes `alphamax`); names that
-  clash with Fortran intrinsics or (case-insensitively) with each other are
-  renamed
+  parameters to `integer`; StaticArrays types map to arrays
+* `SparseMatrixCSC` becomes a `sparse_csc` derived type; a stored `UnitRange`
+  becomes `j2f_unit_range`
+
+**Arrays and memory**
+* scalar and array arithmetic, broadcasting (`.+`, `.*=`, `f.(x)`, `@.`),
+  `x' * y`, `matmul`, indexing with `end`, ranges, masks, linear indexing of
+  matrices, 2-D comprehensions
+* `y = view(x, ...)`, `y = @view x[...]` and `y = x` become **associate**
+  blocks (when `y` is not reassigned), so changes through `y` reach `x` as in
+  Julia; element loops over arrays of structs use associate too
+* `zeros`, `ones`, `fill`, `similar`, `x = []` then `push!`, `pop!`,
+  `insert!`, `deleteat!`, `resize!`, `empty!`, `sort`, `sort!`, `sortperm`,
+  `findall`, `findfirst`, `cumsum`, `cumprod`, `hcat`, ...
+* dense linear algebra `A \ b`, `inv`, `det`, `tr`, `diag`, `Diagonal`,
+  `kron`, `I`, `cholesky(A).L` via small self-contained helpers (no LAPACK
+  needed; each says which LAPACK routine to use instead)
+* sparse `sparse(I, J, V, m, n)`, `spzeros`, `A*x`, `A'*x`, `A[i, j]`, `triu`,
+  `tril`, `Matrix(A)`
+
+**Functions as values**
+* anonymous functions given to `count`, `sum`, `map`, `filter`, `findall`,
+  `findfirst`, `any`, `all`, `maximum`, `minimum` are applied to whole arrays
+  elementwise; `do` blocks likewise
+* local one-expression functions and lambdas assigned to variables are inlined
+  where called (so closures see their captured variables)
+* a function passed to a translated procedure becomes a `procedure(name)`
+  argument; a lambda passed that way becomes a module function
+
+**Strings and I/O**
+* `println`, `print`, `@printf` (formats converted), also with an `io`
+  argument; `@sprintf` into a string; `string(x)` and `"$x"`; `*` and `^` on
+  strings; symbols such as `:triu` become character constants
+
+**Also**: Unicode names are transliterated (`αmax` becomes `alphamax`); names
+that clash with Fortran intrinsics or (case-insensitively) with each other
+are renamed, with a note; procedures that can be `pure` are marked `pure`;
+long lines are continued and long comments wrapped.
 
 ## Types
 
@@ -66,41 +123,59 @@ Fortran needs a declared type for every variable, which Julia code often does
 not give. Types come from, in order:
 
 1. annotations (`x::Vector{Float64}`, `n::Int`, `where {T}` parameters),
-2. the types of the arguments at call sites in the same package,
-3. how an argument is used: indexed (an array), used as an index or loop bound
+2. with `--infer`, the concrete types Julia inferred when running the code:
+   `jl_infer_types.jl` reports for each compiled method specialization its
+   argument types, its local variables' types (`code_typed`) and its return
+   type,
+3. the types of the arguments at call sites in the same package (including
+   calls through procedure arguments),
+4. how an argument is used: indexed (an array), used as an index or loop bound
    (an integer), or its fields match exactly one struct,
-4. local inference from assignments, iterated over the whole package until
-   the types stop changing.
+5. local inference from assignments, iterated over the whole package.
 
 Anything still unknown is declared `real(dp)` with a `! j2f:` note.
+`--infer` is most useful for a library with no calls of its own: write a short
+driver script that calls it, as in `examples/infer/`:
+
+```
+python julia_to_fortran.py examples/infer/infer_lib.jl --infer examples/infer/infer_driver.jl
+```
 
 ## Things to watch in the output
 
-* Julia arrays are references: `y = x` and `y = view(x, ...)` alias `x`, while
-  the Fortran assignment copies. The translator marks these assignments.
-* `c ? a : b` inside an expression becomes `merge(a, b, c)`, which evaluates
-  both branches (statement-level ternaries become `if` blocks).
-* Abstract types, multiple dispatch over abstract types, closures,
-  anonymous functions, `isa`/`typeof`, `try`/`catch`, and MathOptInterface
-  methods are not translated; they are marked with TODO comments.
+* An alias assigned more than once (`y = x` and later `y = z`) is copied, not
+  associated; such assignments are marked.
+* `try`/`catch` cannot catch anything in Fortran; rework it to return an error
+  status.
+* Methods of one function that become type-bound procedures must have
+  matching signatures; the translator unifies their argument types and
+  intents and gives the dummy arguments the same names.
+* Multiple dispatch on arguments other than the first, `typeof`, `isa` outside
+  an `if` chain, multi-statement closures, varargs and splatting,
+  MathOptInterface methods and `show` methods are not translated; they are
+  marked with TODO comments.
 
 ## Tools
 
-* `run_tests.py`: for each `examples/*.jl`, runs it with Julia, translates
-  it, compiles it with gfortran (`-std=f2018 -fcheck=all`), runs it, and
-  compares all numbers printed by the two programs.
+* `run_tests.py [--infer] [--split]`: for each `examples/*.jl`, runs it with
+  Julia, translates it, compiles it with gfortran (`-std=f2018 -fcheck=all`),
+  runs it, and compares all numbers printed by the two programs; `--infer`
+  and `--split` also test those modes.
 * `proc_errors.py file.f90`: compiles a translation with
   `gfortran -fsyntax-only` and lists each procedure with its number of
   compile errors and TODO marks, to show where manual work is needed.
 
 ## Results so far
 
-* `examples/basics.jl` and `examples/ldl.jl` (a QDLDL-style sparse LDL'
-  factorization) translate with no TODO marks, compile, and give the same
-  results as Julia.
-* QDLDL.jl (746 lines): the numerical kernels (`QDLDL_etree`,
-  `QDLDL_factor`, `QDLDL_Lsolve`, `QDLDL_Ltsolve`, `QDLDL_solve`, `permute`)
-  translate nearly or fully; the high-level API (which relies on AMD, `Ref`,
-  `Diagonal`, `triu`) needs manual work.
-* Clarabel.jl (whole package): about 700 procedures. About 220 compile with no
-  errors and no TODO marks; the rest are marked where they need attention.
+* The ten examples (basics, a QDLDL-style LDL' factorization, abstract
+  types, structs, closures, arrays and linear algebra, control flow, strings,
+  a multi-file package, edge cases) translate, compile, and give the same
+  results as Julia, with and without `--infer` and `--split`.
+* QDLDL.jl (746 lines): 18 TODO marks. The numerical kernels
+  (`QDLDL_etree`, `QDLDL_factor`, `QDLDL_Lsolve`, `QDLDL_Ltsolve`,
+  `QDLDL_solve`, the permutations) and the workspace constructor compile; the
+  high-level API (AMD ordering, `Diagonal`, `triu` of dense matrices) needs
+  manual work.
+* Clarabel.jl, without the MathOptInterface, JSON, Python and printing files:
+  about 690 procedures, of which about 320 compile with no errors and about
+  280 also have no TODO marks.
