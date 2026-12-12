@@ -404,8 +404,10 @@ FLOAT_NAMES = {"Float64", "Float32", "Float16", "AbstractFloat", "Real", "Number
                "BigFloat", "Any"}
 INT_NAMES = {"Int", "Int64", "Int32", "Int16", "Int8", "UInt", "UInt64", "UInt32",
              "Integer", "Signed", "Unsigned", "Csize_t", "Cint", "BlasInt"}
-VEC_NAMES = {"Vector", "AbstractVector", "DenseVector", "StridedVector", "SubArray"}
-MAT_NAMES = {"Matrix", "AbstractMatrix", "DenseMatrix", "StridedMatrix", "Symmetric"}
+VEC_NAMES = {"Vector", "AbstractVector", "DenseVector", "StridedVector", "SubArray",
+             "SVector", "MVector", "SizedVector"}          # (StaticArrays too)
+MAT_NAMES = {"Matrix", "AbstractMatrix", "DenseMatrix", "StridedMatrix", "Symmetric",
+             "SMatrix", "MMatrix", "SizedMatrix"}
 ARR_NAMES = {"Array", "AbstractArray", "DenseArray", "StridedArray"}
 RANGE_TYPES = {"UnitRange", "AbstractUnitRange", "OneTo"}
 
@@ -974,7 +976,7 @@ class Translator:
                 self.add_where(where, x)
             return
         if is_sym(w):
-            where[w["s"]] = REAL
+            where[w["s"]] = where_param_guess(w["s"])
         elif is_expr(w, "<:"):
             nm = A(w)[0]["s"] if is_sym(A(w)[0]) else None
             if nm:
@@ -1068,12 +1070,12 @@ class Translator:
         if is_expr(n, "curly"):
             base = qname(A(n)[0])
             targs = A(n)[1:]
-            if base in VEC_NAMES:
-                el = self.type_of_typenode(targs[0], where) if targs else REAL
-                return (el or REAL).r(1) if (el is None or el.rank == 0) else None
-            if base in MAT_NAMES:
-                el = self.type_of_typenode(targs[0], where) if targs else REAL
-                return (el or REAL).r(2)
+            if base in VEC_NAMES | MAT_NAMES:
+                # StaticArrays put the sizes first: SVector{3,T}, MMatrix{3,3,T,9}
+                eargs = [t for t in targs if not is_int(t)]
+                el = self.type_of_typenode(eargs[0], where) if eargs else REAL
+                rank = 1 if base in VEC_NAMES else 2
+                return (el or REAL).r(rank) if (el is None or el.rank == 0) else None
             if base in ARR_NAMES:
                 el = self.type_of_typenode(targs[0], where) if targs else REAL
                 rank = int(targs[1]["i"]) if len(targs) > 1 and is_int(targs[1]) else 1
@@ -4276,6 +4278,9 @@ class Translator:
     def f_Ref(self, ctx, pos, kw):
         return self.expr(ctx, pos[0]) if pos else None
 
+    def f_sizehint_b(self, ctx, pos, kw):
+        return self.expr(ctx, pos[0])   # only a performance hint in Julia
+
     def f_view(self, ctx, pos, kw):
         return self.index(ctx, {"h": "ref", "a": list(pos)})
 
@@ -4858,6 +4863,17 @@ def is_new_call(n):
         return False
     f = A(n)[0]
     return is_sym(f, "new") or (is_expr(f, "curly") and is_sym(A(f)[0], "new"))
+
+
+def where_param_guess(name):
+    """Type for an unbounded type parameter such as T. A heuristic: a name
+    like M3T or MT is a real matrix type and V3T or VT a real vector type (as
+    Clarabel's cones use); anything else is a real scalar type."""
+    if re.fullmatch(r"(M|Mat)\d*T?", name):
+        return REAL.r(2)
+    if re.fullmatch(r"(V|Vec)\d*T?", name):
+        return REAL.r(1)
+    return REAL
 
 
 def type_base_name(n):
