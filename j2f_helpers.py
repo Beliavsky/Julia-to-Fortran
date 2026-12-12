@@ -217,14 +217,85 @@ end function j2f_sort_i
 
 # ---- dense linear algebra
 
+helper("j2f_lstsq", """
+function j2f_lstsq(a, b) result(x)
+   ! Julia A \\ b for a non-square matrix, by Householder QR:
+   ! more rows than columns: the least-squares solution, minimizing ||A x - b||;
+   ! fewer rows than columns: the minimum-norm solution of A x = b.
+   ! A must have full rank (Julia's pivoted QR also handles rank-deficient A).
+   ! For production use call LAPACK dgels (full rank) or dgelsy instead.
+   real(dp), intent(in) :: a(:,:), b(:)
+   real(dp) :: x(size(a,2))
+   real(dp), allocatable :: r(:,:), v(:,:), y(:)
+   real(dp) :: alpha, vv, tol
+   integer :: m, n, p, q, k, j
+   m = size(a, 1)
+   n = size(a, 2)
+   ! factor the tall matrix: A itself (m >= n) or A' (m < n)
+   if (m >= n) then
+      r = a
+   else
+      r = transpose(a)
+   end if
+   p = size(r, 1)
+   q = size(r, 2)
+   allocate(v(p, q))
+   v = 0.0_dp
+   do k = 1, q
+      alpha = norm2(r(k:p, k))
+      if (r(k, k) > 0.0_dp) alpha = -alpha
+      v(k:p, k) = r(k:p, k)
+      v(k, k) = v(k, k) - alpha
+      vv = dot_product(v(k:p, k), v(k:p, k))
+      if (vv > 0.0_dp) then
+         do j = k, q
+            r(k:p, j) = r(k:p, j) - (2.0_dp * dot_product(v(k:p, k), r(k:p, j)) / vv) * v(k:p, k)
+         end do
+      end if
+   end do
+   tol = 1000 * epsilon(1.0_dp) * maxval(abs([(r(k, k), k = 1, q)]))
+   do k = 1, q
+      if (abs(r(k, k)) <= tol) error stop "j2f_lstsq: matrix does not have full rank"
+   end do
+   if (m >= n) then
+      ! x = R \\ (Q' b)
+      y = b
+      do k = 1, q
+         vv = dot_product(v(k:p, k), v(k:p, k))
+         if (vv > 0.0_dp) y(k:p) = y(k:p) - (2.0_dp * dot_product(v(k:p, k), y(k:p)) / vv) * v(k:p, k)
+      end do
+      do k = n, 1, -1
+         x(k) = (y(k) - dot_product(r(k, k+1:n), x(k+1:n))) / r(k, k)
+      end do
+   else
+      ! A' = Q R, so x = Q [R' \\ b; 0]
+      allocate(y(p))
+      y = 0.0_dp
+      do k = 1, m
+         y(k) = (b(k) - dot_product(r(1:k-1, k), y(1:k-1))) / r(k, k)
+      end do
+      do k = q, 1, -1
+         vv = dot_product(v(k:p, k), v(k:p, k))
+         if (vv > 0.0_dp) y(k:p) = y(k:p) - (2.0_dp * dot_product(v(k:p, k), y(k:p)) / vv) * v(k:p, k)
+      end do
+      x = y
+   end if
+end function j2f_lstsq
+""")
+
 helper("j2f_solve", """
 function j2f_solve(a, b) result(x)
-   ! Julia A \\ b for a square matrix: Gaussian elimination with partial
-   ! pivoting. For production use call LAPACK dgesv instead.
+   ! Julia A \\ b: for a square matrix, Gaussian elimination with partial
+   ! pivoting; otherwise least squares (j2f_lstsq).
+   ! For production use call LAPACK dgesv (or dgels) instead.
    real(dp), intent(in) :: a(:,:), b(:)
-   real(dp) :: x(size(b))
+   real(dp) :: x(size(a,2))
    real(dp) :: m(size(a,1), size(a,2)), t
    integer :: i, k, p, n
+   if (size(a, 1) /= size(a, 2)) then
+      x = j2f_lstsq(a, b)
+      return
+   end if
    n = size(a, 1)
    m = a
    x = b
@@ -245,17 +316,24 @@ function j2f_solve(a, b) result(x)
       x(i) = (x(i) - dot_product(m(i, i+1:n), x(i+1:n))) / m(i, i)
    end do
 end function j2f_solve
-""")
+""", deps=["j2f_lstsq"])
 
 helper("j2f_solve_m", """
 function j2f_solve_m(a, b) result(x)
-   ! Julia A \\ B for a square matrix A and a matrix B (one solve per column):
-   ! Gaussian elimination with partial pivoting.
+   ! Julia A \\ B for a matrix B: for a square A, Gaussian elimination with
+   ! partial pivoting on all columns at once; otherwise least squares.
    ! For production use call LAPACK dgesv instead.
    real(dp), intent(in) :: a(:,:), b(:,:)
-   real(dp) :: x(size(b,1), size(b,2))
+   real(dp) :: x(size(a,2), size(b,2))
    real(dp) :: m(size(a,1), size(a,2)), t
    integer :: i, k, p, n
+   if (size(a, 1) /= size(a, 2)) then
+      ! non-square: least squares for each column (refactors A each time)
+      do k = 1, size(b, 2)
+         x(:, k) = j2f_lstsq(a, b(:, k))
+      end do
+      return
+   end if
    n = size(a, 1)
    m = a
    x = b
@@ -276,7 +354,7 @@ function j2f_solve_m(a, b) result(x)
       x(i, :) = (x(i, :) - matmul(m(i, i+1:n), x(i+1:n, :))) / m(i, i)
    end do
 end function j2f_solve_m
-""")
+""", deps=["j2f_lstsq"])
 
 helper("j2f_hcat_r", """
 pure function j2f_hcat_r(a, b) result(c)

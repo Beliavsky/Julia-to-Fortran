@@ -104,6 +104,17 @@ println(vec(triu(A)), " ", vec(tril(A, -1)), " ", vec(triu(A, 1)))
 T2 = copy(A)
 tril!(T2)
 println(vec(T2))
+# least squares: A \ b for a non-square A
+function line_fit(t, y)
+    X = hcat(ones(length(t)), t)
+    return X \ y
+end
+tt = [0.0, 1.0, 2.0, 3.0, 4.0]
+yy = [1.1, 2.9, 5.2, 7.1, 8.8]
+println(line_fit(tt, yy))
+W = [1.0 2.0 3.0; 4.0 5.0 6.5]       # fewer rows than columns: minimum-norm solution
+println(W \ [1.0, 2.0])
+println(vec([1.0 0.0; 1.0 1.0; 1.0 2.0] \ [1.0 2.0; 2.0 2.5; 2.9 3.1]))
 blk = Blocks([1:2, 3:5])
 zz = [1.0, 2.0, 3.0, 4.0, 5.0]
 println(block_sums!(blk, zz), " ", zz, " ", length(blk.rngs[2]), " ", last(blk.rngs[1]))

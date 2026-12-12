@@ -94,7 +94,8 @@ helpers use default integers throughout.
   `findall`, `findfirst`, `cumsum`, `cumprod`, `hcat`, ...
 * concatenation of matrices: `[A B]`, `[A; B]`, `[A B; C D]`, `hcat`, `vcat`
   (vectors count as columns)
-* dense linear algebra `A \ b` and `A \ B`, `inv`, `det`, `tr`, `diag`,
+* dense linear algebra `A \ b` and `A \ B` (least squares for a non-square
+  `A` with full rank: minimum norm when it has fewer rows than columns), `inv`, `det`, `tr`, `diag`,
   `Diagonal`, `kron`, `I`, `cholesky(A).L`, `triu`, `tril`, `triu!`, `tril!`
   via small self-contained helpers (no LAPACK needed; each says which LAPACK
   routine to use instead)
