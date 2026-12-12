@@ -1,6 +1,6 @@
 # infer_lib.jl: functions with no type annotations and no calls in this file.
 # Without --infer the translator must guess their types; with
-#   python julia_to_fortran.py examples/infer_lib.jl --infer examples/infer_driver.jl
+#   python julia_to_fortran.py examples/infer/infer_lib.jl --infer examples/infer/infer_driver.jl
 # it uses the types Julia inferred when the driver called them.
 
 function weighted_count(w, flags)
