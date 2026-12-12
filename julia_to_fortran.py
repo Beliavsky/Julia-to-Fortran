@@ -1862,8 +1862,7 @@ class Translator:
         elif h == "const":
             self.stmt(ctx, A(s)[0])
         elif h == "try":
-            ctx.todo("try/catch: only the try block is translated")
-            self.block(ctx, A(s)[0])
+            self.try_stmt(ctx, s)
         elif h == "function" and len(A(s)) == 2:
             lf = local_function_parts(A(s)[0], A(s)[1])
             if lf is not None:
@@ -1878,6 +1877,42 @@ class Translator:
         else:
             ctx.todo(f"unsupported statement ({h}): " + ctx.source_line())
             ctx.flush_todos()
+
+    def try_stmt(self, ctx, s):
+        """try/catch/finally. Fortran has no exceptions: the try block runs as
+        written (an error in it stops the program), the catch block is kept
+        for a person to rework (in a block that never runs), and the finally
+        block runs afterwards."""
+        a = A(s)
+        body = a[0]
+        catch_var = a[1] if len(a) > 1 else False
+        catch_blk = a[2] if len(a) > 2 else False
+        finally_blk = a[3] if len(a) > 3 else False
+        has_catch = catch_blk is not False and real_stmts(catch_blk) if is_expr(catch_blk, "block") \
+            else catch_blk not in (False, None)
+        if has_catch:
+            ctx.todo("try/catch: Fortran has no exceptions, so an error in the try block "
+                     "stops the program; the catch block below never runs. Return an error "
+                     "status (e.g. an integer stat argument) instead")
+        self.block(ctx, body)
+        if has_catch:
+            cv = f" {catch_var['s']}" if is_sym(catch_var) else ""
+            ctx.emit(f"if (.false.) then  ! catch{cv}")
+            ctx.ind += 1
+            if is_sym(catch_var):
+                ctx.var(catch_var["s"], STR)
+            self.block(ctx, catch_blk)
+            ctx.ind -= 1
+            ctx.emit("end if")
+        if finally_blk not in (False, None):
+            ctx.emit("! finally")
+            self.block(ctx, finally_blk)
+
+    def label_number(self, ctx, name):
+        labels = ctx.__dict__.setdefault("labels", {})
+        if name not in labels:
+            labels[name] = 100 + 10 * len(labels)
+        return labels[name]
 
     def cond(self, ctx, n):
         if is_expr(n, "block"):
@@ -2788,6 +2823,15 @@ class Translator:
             self.print_stmt(ctx, [r for r in rest if not is_expr(r, "=")][:1] or [m], newline=True)
             return
         if m in ("@debug", "@timeit_debug"):
+            return
+        if m in ("@goto", "@label") and rest and is_sym(rest[0]):
+            n = self.label_number(ctx, rest[0]["s"])
+            if m == "@goto":
+                ctx.emit(f"go to {n}")
+            else:
+                # a label is written at the start of the line in free form too
+                ctx.flush_todos()
+                ctx.lines.append(f"{n:<5d}" + "   " * max(ctx.ind - 1, 0) + "continue  ! " + rest[0]["s"])
             return
         if m in ("@show",):
             for r in rest:
