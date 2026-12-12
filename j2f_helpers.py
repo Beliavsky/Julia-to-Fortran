@@ -100,6 +100,43 @@ elemental function j2f_cld(a, b) result(q)
 end function j2f_cld
 """)
 
+# ---- strings
+
+helper("j2f_str_r", """
+function j2f_str_r(x) result(s)
+   ! Julia string(x) for a real (Fortran's g0 format, not Julia's shortest form)
+   real(dp), intent(in) :: x
+   character(len=:), allocatable :: s
+   character(len=64) :: buf
+   write(buf, "(g0)") x
+   s = trim(adjustl(buf))
+end function j2f_str_r
+""")
+
+helper("j2f_str_i", """
+function j2f_str_i(x) result(s)
+   ! Julia string(x) for an integer
+   integer, intent(in) :: x
+   character(len=:), allocatable :: s
+   character(len=32) :: buf
+   write(buf, "(i0)") x
+   s = trim(buf)
+end function j2f_str_i
+""")
+
+helper("j2f_str_l", """
+function j2f_str_l(x) result(s)
+   ! Julia string(x) for a logical
+   logical, intent(in) :: x
+   character(len=:), allocatable :: s
+   if (x) then
+      s = "true"
+   else
+      s = "false"
+   end if
+end function j2f_str_l
+""")
+
 # ---- sorting
 
 helper("j2f_sortperm_r", """

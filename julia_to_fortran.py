@@ -2282,6 +2282,9 @@ class Translator:
             v = ctx.var(lhs["s"], Ty("derived", 0, st.fname))
             self.new_assign(ctx, v.fname, st, split_call_args(rhs)[0])
             return
+        if is_expr(rhs, "macrocall") and (qname(A(rhs)[0]) or "") in ("@sprintf", "Printf.@sprintf"):
+            self.sprintf_assign(ctx, lhs, [a for a in A(rhs)[1:] if not is_line(a)])
+            return
         if call_name(rhs) in ("pop!", "popfirst!") and len(A(rhs)) == 2:
             a = self.expr(ctx, A(rhs)[1])
             t = self.lhs(ctx, lhs, a.ty.elem())
@@ -2774,11 +2777,28 @@ class Translator:
             out.append(f"{nm}={e.code}")
         return out
 
+    def io_unit(self, ctx, n):
+        """Fortran unit for a Julia I/O stream argument, or None if n is not
+        one (stdout, stderr, or an argument named or declared as a stream)."""
+        if is_sym(n, "stdout"):
+            return "*"
+        if is_sym(n, "stderr"):
+            return "0"
+        if is_sym(n) and n["s"] in ctx.vars:
+            prm = next((q for q in ctx.proc.params if q.jname == n["s"]), None) if ctx.proc else None
+            declared_io = prm is not None and type_base_name(prm.tynode) in ("IO", "IOStream", "IOBuffer")
+            if declared_io or n["s"] in IO_NAMES:
+                v = ctx.vars[n["s"]]
+                v.ty = INT
+                return v.fname
+        return None
+
     def print_stmt(self, ctx, items, newline=True):
-        if items and is_sym(items[0], "stdout"):
+        unit = self.io_unit(ctx, items[0]) if items else None
+        if unit is not None:
             items = items[1:]
-        if items and is_sym(items[0], "stderr"):
-            items = items[1:]
+        if unit == "*":
+            unit = None
         parts = []
         any_array = False
         for it in items:
@@ -2799,10 +2819,12 @@ class Translator:
             ctx.emit('print "(a)", ""' if newline else "")
             return
         fmt = '"(*(g0,1x))"' if any_array else '"(*(g0))"'
-        if newline:
+        if newline and unit is None:
             ctx.emit(wrap_call(f"print {fmt},", codes, paren_args=False))
+        elif newline:
+            ctx.emit(wrap_call(f"write({unit}, {fmt})", codes, paren_args=False))
         else:
-            ctx.emit(wrap_call(f'write(*, {fmt}, advance="no")', codes, paren_args=False))
+            ctx.emit(wrap_call(f'write({unit or "*"}, {fmt}, advance="no")', codes, paren_args=False))
 
     def macro_stmt(self, ctx, s):
         m = qname(A(s)[0]) or ""
@@ -2842,11 +2864,37 @@ class Translator:
         ctx.flush_todos()
 
     def printf(self, ctx, rest):
+        unit = "*"
+        if len(rest) >= 2 and not is_str(rest[0]) and is_str(rest[1]):
+            # @printf(io, "format", args...)
+            unit = self.io_unit(ctx, rest[0]) or self.expr(ctx, rest[0]).code
+            rest = rest[1:]
         if not rest or not is_str(rest[0]):
             ctx.todo("@printf with a non-literal format")
             return
-        fmt = rest[0]
-        es = [self.expr(ctx, r) for r in rest[1:]]
+        f, newline = self.printf_format(ctx, rest[0])
+        codes = [self.expr(ctx, r).code for r in rest[1:]]
+        if newline:
+            ctx.emit(wrap_call(f"write({unit}, {f})", codes, paren_args=False))
+        else:
+            ctx.emit(wrap_call(f'write({unit}, {f}, advance="no")', codes, paren_args=False))
+
+    def sprintf_assign(self, ctx, lhs, rest):
+        """s = @sprintf("format", args...): an internal write into s."""
+        if not rest or not is_str(rest[0]):
+            ctx.todo("@sprintf with a non-literal format")
+            return
+        f, _ = self.printf_format(ctx, rest[0])
+        codes = [self.expr(ctx, r).code for r in rest[1:]]
+        t = self.lhs(ctx, lhs, STR)
+        ctx.emit(f"if (allocated({t.code})) deallocate({t.code})")
+        ctx.emit(f"allocate(character(len=256) :: {t.code})")
+        ctx.emit(wrap_call(f"write({t.code}, {f})", codes, paren_args=False))
+        ctx.emit(f"{t.code} = trim({t.code})")
+
+    def printf_format(self, ctx, fmt):
+        """Fortran format string for a C-style printf format; and whether
+        the format ends with a newline."""
         newline = fmt.endswith("\n")
         if newline:
             fmt = fmt[:-1]
@@ -2882,12 +2930,7 @@ class Translator:
                 fparts.append("'" + v.replace("'", "''").replace('"', '""') + "'")
             else:
                 fparts.append(v)
-        f = '"(' + ",".join(fparts) + ')"'
-        codes = [e.code for e in es]
-        if newline:
-            ctx.emit(wrap_call(f"write(*, {f})", codes, paren_args=False))
-        else:
-            ctx.emit(wrap_call(f'write(*, {f}, advance="no")', codes, paren_args=False))
+        return '"(' + ",".join(fparts) + ')"', newline
 
     # ---- expressions
     def expr(self, ctx, n):
@@ -2912,7 +2955,7 @@ class Translator:
         if isinstance(n, dict) and "c" in n:
             return E(fstring(n["c"]), STR)
         if isinstance(n, dict) and "q" in n:
-            ctx.todo(f"symbol :{jstr(n['q'])}")
+            # a Julia Symbol such as :triu becomes a character constant
             return E(fstring(jstr(n["q"])), STR)
         if is_sym(n):
             return self.symbol(ctx, n["s"])
@@ -2992,9 +3035,7 @@ class Translator:
                 if is_str(x):
                     parts.append(fstring(x))
                 else:
-                    e = self.expr(ctx, x)
-                    ctx.todo("string interpolation of a non-string outside print")
-                    parts.append(e.code)
+                    parts.append(self.to_str(ctx, self.expr(ctx, x)).code)
             return E(" // ".join(parts), STR, P_CAT)
         if h == "tuple":
             ctx.todo("tuple value " + jstr(n))
@@ -3040,6 +3081,9 @@ class Translator:
             return E(".true.", LOG)
         if s == "false":
             return E(".false.", LOG)
+        if s in ("stdout", "stderr"):
+            # I/O streams as Fortran unit numbers (output_unit and error_unit)
+            return E("6" if s == "stdout" else "0", INT)
         if s == "nothing":
             ctx.todo("nothing used as a value")
             return E("nothing", NONE)
@@ -3621,6 +3665,9 @@ class Translator:
         a_adj = is_expr(an, "'")
         a = self.expr(ctx, A(an)[0] if a_adj else an)
         b = self.expr(ctx, bn)
+        if a.ty.base == "character" or b.ty.base == "character":
+            # Julia's * on strings concatenates
+            return E(f"{paren(a, P_CAT)} // {paren(b, P_CAT + 0.5)}", STR, P_CAT)
         if a.ty.dname == "sparse_csc" and b.ty.rank == 1:
             h = "j2f_spmv_t" if a_adj else "j2f_spmv"
             self.helpers.add(h)
@@ -3687,6 +3734,8 @@ class Translator:
                 return E(f"{paren(b, P_MUL)} / {paren(a, P_MUL + 0.5)}", promote(a.ty, b.ty), P_MUL)
             ctx.todo("left division A \\ B: call a LAPACK solver")
             return E(f"j2f_todo_solve({a.code}, {b.code})", b.ty)
+        if op == "^" and a.ty.base == "character":
+            return E(f"repeat({a.code}, {b.code})", STR)
         if op == "^":
             t = promote(a.ty, b.ty)
             if a.ty.rank == 2 and not dotted:
@@ -4344,11 +4393,32 @@ class Translator:
         return convert_to(e, INT.r(e.ty.rank), explicit=True)
 
     def f_string(self, ctx, pos, kw):
-        es = [self.expr(ctx, a) for a in pos]
-        if all(e.ty.base == "character" for e in es):
-            return E(" // ".join(e.code for e in es), STR, P_CAT)
-        ctx.todo("string() of a number: use an internal write")
-        return E(" // ".join(e.code for e in es), STR, P_CAT)
+        es = [self.to_str(ctx, self.expr(ctx, a)) for a in pos]
+        return E(" // ".join(paren(e, P_CAT) for e in es), STR, P_CAT)
+
+    def to_str(self, ctx, e):
+        """A value as character: Julia string(x) or "$x"."""
+        if e.ty.base == "character":
+            return e
+        if e.ty.rank == 0:
+            h = {"integer": "j2f_str_i", "real": "j2f_str_r", "logical": "j2f_str_l"}.get(e.ty.base)
+            if h:
+                self.helpers.add(h)
+                return E(f"{h}({e.code})", STR)
+        ctx.todo(f"string of a {e.ty.base} value of rank {e.ty.rank}")
+        return E(e.code, STR)
+
+    def f_repeat(self, ctx, pos, kw):
+        s, n = self.expr(ctx, pos[0]), self.expr(ctx, pos[1])
+        if s.ty.base == "character":
+            return E(f"repeat({s.code}, {n.code})", STR)
+        return None
+
+    def f_uppercase(self, ctx, pos, kw):
+        ctx.todo("uppercase: no Fortran intrinsic; write a small loop over achar/iachar")
+        return None
+
+    f_lowercase = f_uppercase
 
     def f_isnothing(self, ctx, pos, kw):
         v = ctx.vars.get(pos[0]["s"]) if pos and is_sym(pos[0]) else None
@@ -4763,6 +4833,8 @@ def do_to_call(n):
     return {"h": "call", "a": [A(c)[0], lam] + A(c)[1:]}
 
 
+IO_NAMES = {"io", "stream", "ostream", "out", "fio", "logio", "outio", "iostream"}
+
 HOF_REDUCE = {"sum": "sum", "prod": "product", "maximum": "maxval", "minimum": "minval",
               "any": "any", "all": "all", "count": "count"}
 HOF_NAMES = set(HOF_REDUCE) | {"map", "filter", "findall", "findfirst", "findlast"}
@@ -4950,6 +5022,8 @@ def is_value_expr(s):
         return False
     if is_sym(s) or is_int(s) or is_float(s) or is_str(s) or isinstance(s, bool):
         return True
+    if isinstance(s, dict) and ("q" in s or "c" in s):
+        return True     # :symbol or 'c'
     if not is_expr(s):
         return False
     h = hd(s)
