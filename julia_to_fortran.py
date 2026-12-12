@@ -1652,6 +1652,16 @@ class Translator:
             prefix = "elemental "
         head = f"{prefix}{p.kind} {p.fname}({', '.join(dummies)}){result_line}"
         out.extend(wrap_line(head))
+        # names renamed because Fortran ignores case (A and a in one procedure)
+        lowered = {}
+        for jn in ctx.vars:
+            if not jn.startswith("#"):
+                lowered.setdefault(translit(jn).lower(), []).append(jn)
+        for group in lowered.values():
+            if len(group) > 1:
+                renames = [f"{jn} is {ctx.vars[jn].fname}" for jn in group if ctx.vars[jn].fname != translit(jn)]
+                if renames:
+                    out.append(f"   ! j2f: Fortran names ignore case: {', '.join(renames)}")
         out.extend(decls)
         out.extend(prologue)
         out.extend(body_lines)
@@ -1819,7 +1829,7 @@ class Translator:
                 c = self.short_circuit(ctx, cn)
                 ctx.emit(f"if (.not. {c}) exit")
             else:
-                c = self.cond(ctx, cn)
+                c = self.cond_no_hoist(ctx, cn)
                 ctx.emit(f"do while ({c})")
                 ctx.ind += 1
                 ctx.loop_depth += 1
@@ -1920,6 +1930,15 @@ class Translator:
             labels[name] = 100 + 10 * len(labels)
         return labels[name]
 
+    def cond_no_hoist(self, ctx, n):
+        """A condition evaluated where statements cannot be placed before it
+        (do while, else if): no temporaries for c ? a : b."""
+        ctx.no_hoist = getattr(ctx, "no_hoist", 0) + 1
+        try:
+            return self.cond(ctx, n)
+        finally:
+            ctx.no_hoist -= 1
+
     def cond(self, ctx, n):
         if is_expr(n, "block"):
             rs = real_stmts(n)
@@ -2016,6 +2035,8 @@ class Translator:
                 ctx.emit("end if")
                 return
             c = self.short_circuit(ctx, a[0])
+        elif kw != "if":
+            c = self.cond_no_hoist(ctx, a[0])
         else:
             c = self.cond(ctx, a[0])
         ctx.emit(f"{kw} ({c}) then")
@@ -2093,7 +2114,7 @@ class Translator:
     def if_assign(self, ctx, n, make, kw="if"):
         """Emit c ? a : b (possibly nested) as an if block; make(E) gives the assignment."""
         a = A(n)
-        c = self.cond(ctx, a[0])
+        c = self.cond(ctx, a[0]) if kw == "if" else self.cond_no_hoist(ctx, a[0])
         ctx.emit(f"{kw} ({c}) then")
         ctx.ind += 1
         self.emit_value(ctx, a[1], make)
@@ -3251,6 +3272,14 @@ class Translator:
         return E(f"reshape([{', '.join(cols)}], [{nr}, {nc}])", t.r(2))
 
     def comprehension(self, ctx, n):
+        # the body is evaluated for each element: no hoisted temporaries
+        ctx.no_hoist = getattr(ctx, "no_hoist", 0) + 1
+        try:
+            return self.comprehension_(ctx, n)
+        finally:
+            ctx.no_hoist -= 1
+
+    def comprehension_(self, ctx, n):
         g = A(n)[0] if hd(n) == "comprehension" else n
         if is_expr(g, "flatten"):
             ctx.todo("nested generator")
@@ -3314,8 +3343,19 @@ class Translator:
         x = self.expr(ctx, a[1])
         y = self.expr(ctx, a[2]) if len(a) > 2 else E("0", INT)
         t = unify(x.ty, y.ty)
-        ctx.todo("c ? a : b translated with merge(), which evaluates both branches") \
-            if (has_call(a[1]) or has_call(a[2] if len(a) > 2 else None)) else None
+        risky = any(has_call(b) or any(is_expr(z, "ref") for z in walk(b))
+                    for b in a[1:3] if b is not None)
+        if risky and t.rank == 0 and c.ty.rank == 0 and not getattr(ctx, "no_hoist", 0) and t.known:
+            # evaluate only the branch that is taken: compute it first into a temporary
+            tv = ctx.tmp(t, "sel")
+            ctx.emit(f"if ({c.code}) then")
+            ctx.emit(f"   {tv.fname} = {convert_to(x, t).code}")
+            ctx.emit("else")
+            ctx.emit(f"   {tv.fname} = {convert_to(y, t).code}")
+            ctx.emit("end if")
+            return E(tv.fname, t)
+        if risky:
+            ctx.todo("c ? a : b translated with merge(), which evaluates both branches")
         return E(f"merge({convert_to(x, t).code}, {convert_to(y, t).code}, {c.code})", t)
 
     # ---- calls in expressions
@@ -3477,7 +3517,11 @@ class Translator:
         if len(arrays) != len(ps):
             return None
         mapped = dotify(substitute(body, dict(zip(ps, arrays))))
-        m = self.expr(ctx, mapped)
+        ctx.no_hoist = getattr(ctx, "no_hoist", 0) + 1
+        try:
+            m = self.expr(ctx, mapped)
+        finally:
+            ctx.no_hoist -= 1
         arr = self.expr(ctx, arrays[0])
         if kw:
             ctx.todo(f"{name} with keyword arguments")
