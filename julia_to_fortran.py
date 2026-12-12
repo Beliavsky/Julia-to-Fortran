@@ -407,6 +407,13 @@ INT_NAMES = {"Int", "Int64", "Int32", "Int16", "Int8", "UInt", "UInt64", "UInt32
 VEC_NAMES = {"Vector", "AbstractVector", "DenseVector", "StridedVector", "SubArray"}
 MAT_NAMES = {"Matrix", "AbstractMatrix", "DenseMatrix", "StridedMatrix", "Symmetric"}
 ARR_NAMES = {"Array", "AbstractArray", "DenseArray", "StridedArray"}
+RANGE_TYPES = {"UnitRange", "AbstractUnitRange", "OneTo"}
+
+UNIT_RANGE_TYPE = """\
+type :: j2f_unit_range
+   ! a Julia UnitRange{Int} stored as a value: first:last
+   integer :: first = 1, last = 0
+end type j2f_unit_range"""
 
 
 # --------------------------------------------------------------------------
@@ -735,6 +742,7 @@ class Translator:
         self.helpers = set()
         self.uses_ieee = False
         self.uses_sparse = False
+        self.uses_unit_range = False
         self.uses_pi = False
         self.n_todo = 0
         self.top_todos = []
@@ -1046,6 +1054,9 @@ class Translator:
                 return REAL.r(1)
             if s in MAT_NAMES:
                 return REAL.r(2)
+            if s in RANGE_TYPES:
+                self.uses_unit_range = True
+                return Ty("derived", 0, "j2f_unit_range")
             if s in ("SparseMatrixCSC", "AbstractSparseMatrix"):
                 self.uses_sparse = True
                 return Ty("derived", 0, "sparse_csc")
@@ -1067,6 +1078,9 @@ class Translator:
                 el = self.type_of_typenode(targs[0], where) if targs else REAL
                 rank = int(targs[1]["i"]) if len(targs) > 1 and is_int(targs[1]) else 1
                 return (el or REAL).r(rank)
+            if base in RANGE_TYPES:
+                self.uses_unit_range = True
+                return Ty("derived", 0, "j2f_unit_range")
             if base in ("SparseMatrixCSC", "AbstractSparseMatrix"):
                 self.uses_sparse = True
                 return Ty("derived", 0, "sparse_csc")
@@ -2194,6 +2208,10 @@ class Translator:
                 return r[1], r[0], "-1"
         if is_expr(it, "call") and name in ("range",):
             ctx.todo("range(...) loop")
+        if is_sym(it) or field_access(it) or is_expr(it, "ref"):
+            e = self.expr(ctx, it)
+            if is_unit_range(e.ty) and e.ty.rank == 0:
+                return f"{e.code}%first", f"{e.code}%last", None
         return None
 
     def assign(self, ctx, lhs, rhs, broadcast=False):
@@ -2593,7 +2611,10 @@ class Translator:
                     et = unify(et, e.ty)
                 v.ty = et.r(1)
                 a = E(a.code, v.ty)
-            vals = [convert_to(e, a.ty.elem()).code for e in ves]
+            if is_unit_range(a.ty):
+                vals = [self.expr_as(ctx, x, a.ty.elem()).code for x in pos[1:]]
+            else:
+                vals = [convert_to(e, a.ty.elem()).code for e in ves]
             ctx.emit(f"{a.code} = [{a.code}, {', '.join(vals)}]")
             return
         if name == "pop!" and len(pos) == 1:
@@ -3061,6 +3082,11 @@ class Translator:
                     res_rank += 1
                 else:
                     e = self.expr(ctx, ix)
+                    if is_unit_range(e.ty) and e.ty.rank == 0:
+                        # z[r] with a stored range r: a section, so a view stays an alias
+                        out.append(f"{e.code}%first:{e.code}%last")
+                        res_rank += 1
+                        continue
                     if e.ty.base == "logical" and e.ty.rank == 1:
                         mask = e
                         out.append(":")
@@ -3296,6 +3322,19 @@ class Translator:
         ctx.todo(f"unknown function {name}")
         return E(f"{translit(name)}({', '.join(e.code for e in es)})", UNK)
 
+    def expr_as(self, ctx, n, t):
+        """Translate n as a value of type t: like convert_to(expr(n), t), and
+        also builds stored ranges (a:b as a j2f_unit_range) from range
+        expressions."""
+        if is_unit_range(t) and t.rank == 0 and call_name(n) == ":" and len(A(n)) == 3:
+            lo, hi = self.expr(ctx, A(n)[1]), self.expr(ctx, A(n)[2])
+            self.uses_unit_range = True
+            return E(f"j2f_unit_range({lo.code}, {hi.code})", t)
+        if is_unit_range(t) and t.rank == 1 and is_expr(n, "vect"):
+            es = [self.expr_as(ctx, x, t.elem()) for x in A(n)]
+            return E(wrap_list([e.code for e in es]), t)
+        return convert_to(self.expr(ctx, n), t)
+
     def proc_by_fname(self, fname):
         for ms in self.procs.values():
             for m in ms:
@@ -3425,7 +3464,7 @@ class Translator:
                 continue
             if fj not in st.ftys:
                 ctx.todo(f"{st.jname} has no field {fj}")
-            e = convert_to(self.expr(ctx, val), st.ftys.get(fj, UNK))
+            e = self.expr_as(ctx, val, st.ftys.get(fj, UNK))
             codes.append(f"{st.fnames.get(fj, translit(fj))}={e.code}" if use_kw else e.code)
         given = {fj for fj, _ in items}
         missing = [fj for fj, _ in st.fields if fj not in given and fj not in st.defaults
@@ -3647,6 +3686,8 @@ class Translator:
         e = self.expr(ctx, pos[0])
         if e.ty.base == "character" and e.ty.rank == 0:
             return E(f"len({e.code})", INT)
+        if is_unit_range(e.ty) and e.ty.rank == 0:
+            return E(f"({e.code}%last - {e.code}%first + 1)", INT)
         return E(f"size({e.code})", INT)
 
     def f_size(self, ctx, pos, kw):
@@ -4182,10 +4223,14 @@ class Translator:
 
     def f_first(self, ctx, pos, kw):
         e = self.expr(ctx, pos[0])
+        if is_unit_range(e.ty) and e.ty.rank == 0:
+            return E(f"{e.code}%first", INT)
         return E(f"{e.code}(1)", e.ty.elem())
 
     def f_last(self, ctx, pos, kw):
         e = self.expr(ctx, pos[0])
+        if is_unit_range(e.ty) and e.ty.rank == 0:
+            return E(f"{e.code}%last", INT)
         return E(f"{e.code}(size({e.code}))", e.ty.elem())
 
     def f_cumsum(self, ctx, pos, kw):
@@ -4402,6 +4447,10 @@ class Translator:
             mod.append("")
             mod.extend(SPARSE_TYPE.split("\n"))
             public.append("sparse_csc")
+        if self.uses_unit_range:
+            mod.append("")
+            mod.extend(UNIT_RANGE_TYPE.split("\n"))
+            public.append("j2f_unit_range")
         for st in self.structs.values():
             public.append(st.fname)
         for ab in self.abstracts.values():
@@ -4681,6 +4730,10 @@ def free_symbols(n, bound):
         if is_sym(x) and x["s"] not in bound:
             out.add(x["s"])
     return out
+
+
+def is_unit_range(t):
+    return t is not None and t.base == "derived" and t.dname == "j2f_unit_range"
 
 
 def is_new_call(n):

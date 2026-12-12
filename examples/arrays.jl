@@ -38,6 +38,22 @@ function grow()
     return v, last_value
 end
 
+# ranges stored as values, as in Clarabel's composite cone
+struct Blocks
+    rngs::Vector{UnitRange{Int}}
+end
+
+function block_sums!(b::Blocks, z)
+    s = zeros(length(b.rngs))
+    for (k, r) in enumerate(b.rngs)
+        s[k] = sum(view(z, r))
+        for i in r
+            z[i] *= 2
+        end
+    end
+    return s
+end
+
 function untyped_growth(n)
     v = []
     for i in 1:n
@@ -78,3 +94,6 @@ println(findall(x .> 100.0), " ", findfirst(x .> 100.0))
 println(cumprod([1.0, 2.0, 3.0]))
 println(vec(hcat([1.0, 2.0], [3.0, 4.0])))
 println(vec(kron([1.0 2.0], [1.0, 1.0])))
+blk = Blocks([1:2, 3:5])
+zz = [1.0, 2.0, 3.0, 4.0, 5.0]
+println(block_sums!(blk, zz), " ", zz, " ", length(blk.rngs[2]), " ", last(blk.rngs[1]))
