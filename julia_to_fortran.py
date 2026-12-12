@@ -411,6 +411,8 @@ MAT_NAMES = {"Matrix", "AbstractMatrix", "DenseMatrix", "StridedMatrix", "Symmet
 ARR_NAMES = {"Array", "AbstractArray", "DenseArray", "StridedArray"}
 RANGE_TYPES = {"UnitRange", "AbstractUnitRange", "OneTo"}
 
+REAL_KINDS = {"double": "kind(1.0d0)", "single": "kind(1.0)", "quad": "selected_real_kind(33)"}
+
 UNIT_RANGE_TYPE = """\
 type :: j2f_unit_range
    ! a Julia UnitRange{Int} stored as a value: first:last
@@ -736,6 +738,8 @@ class Translator:
         self.type_aliases = {}   # julia name -> type expression (const T = Float64)
         self.lambda_procs = {}   # id of an anonymous function node -> Proc made from it
         self.inferred = {}       # function name -> entries from jl_infer_types.jl (--infer)
+        self.split = False       # --split: submodules, one per Julia file
+        self.real_kind = "double"
         self.enums = {}          # enum type name -> [value names]
         self.consts = {}         # julia name -> (fname, node, file, line)
         self.module_name = None
@@ -4480,7 +4484,7 @@ class Translator:
         for p in all_procs:
             self.safe(self.gen_proc, p, False)
         generics = {}
-        items_text = []
+        chunks = []     # (Julia file, lines, Proc or None): what goes after contains
         for kind, obj, file, line in self.items:
             if kind == "proc":
                 obj_cmts = []
@@ -4488,15 +4492,16 @@ class Translator:
                     obj_cmts.extend(fortran_comment_lines(txt))
                 try:
                     text = self.gen_proc(obj, final=True)
+                    ok = True
                 except Exception as ex:
                     if self.debug:
                         raise
                     self.n_todo += 1
                     text = [f"! TODO(j2f): j2f could not translate {obj.jname} "
                             f"({type(ex).__name__}: {ex})"]
-                contains.append("")
-                contains.extend(obj_cmts)
-                contains.extend(text)
+                    ok = False
+                chunks.append((file, [""] + obj_cmts, None))
+                chunks.append((file, text, obj if ok else None))
                 if obj.generic:
                     generics.setdefault(obj.generic, []).append(obj.fname)
             elif kind in ("struct", "abstract"):
@@ -4523,29 +4528,40 @@ class Translator:
                 else:
                     decl_lines.append(f"{t.decl()}, parameter :: {fn}({', '.join([':'] * t.rank).replace(':', '*')}) = {e.code}")
             elif kind == "doc":
-                contains.append("")
-                for ln in obj.strip("\n").split("\n"):
-                    contains.append(("! " + ln).rstrip())
+                chunks.append((file, [""] + [("! " + ln).rstrip() for ln in obj.strip("\n").split("\n")],
+                               None))
             elif kind == "comment":
-                (contains if contains else decl_lines).append(f"! {obj}")
+                if chunks:
+                    chunks.append((file, [f"! {obj}"], None))
+                else:
+                    decl_lines.append(f"! {obj}")
             elif kind == "todo":
                 self.n_todo += 1
-                (contains if contains else decl_lines).append(f"! TODO(j2f): {obj}")
+                if chunks:
+                    chunks.append((file, [f"! TODO(j2f): {obj}"], None))
+                else:
+                    decl_lines.append(f"! TODO(j2f): {obj}")
         main = self.gen_main(final=True)
+        extra = []      # module procedures that always stay in the (parent) module
         for fam in self.families.values():
             if fam.stub:
-                contains.append("")
-                contains.extend(self.stub_text(fam))
+                extra.append("")
+                extra.extend(self.stub_text(fam))
             if getattr(fam, "mismatch", False):
                 self.n_todo += 1
-                contains.append(f"! TODO(j2f): the methods of {fam.jname} differ in number of "
-                                f"arguments or in being functions/subroutines; type-bound "
-                                f"procedures need matching signatures")
+                extra.append(f"! TODO(j2f): the methods of {fam.jname} differ in number of "
+                             f"arguments or in being functions/subroutines; type-bound "
+                             f"procedures need matching signatures")
         for ab in self.abstracts.values():
             if ab.push_used:
-                contains.append("")
-                contains.extend(self.push_helper(ab))
+                extra.append("")
+                extra.extend(self.push_helper(ab))
         self.helpers = j2f_helpers.closure(self.helpers)
+        self.mark_pure(chunks, generics)
+        if not self.split:
+            for _, lines, _ in chunks:
+                contains.extend(lines)
+            contains.extend(extra)
         if j2f_helpers.needs_sparse(self.helpers):
             self.uses_sparse = True
         has_module = bool(contains or decl_lines or self.helpers or self.uses_sparse or self.uses_pi
@@ -4558,7 +4574,7 @@ class Translator:
                        "ieee_negative_inf, ieee_quiet_nan, ieee_is_nan, ieee_is_finite")
         mod.append("implicit none")
         mod.append("private")
-        mod.append("integer, parameter, public :: dp = kind(1.0d0)")
+        mod.append(f"integer, parameter, public :: dp = {REAL_KINDS[self.real_kind]}")
         if self.uses_pi:
             mod.append("real(dp), parameter, public :: pi = acos(-1.0_dp)")
         public = []
@@ -4593,6 +4609,18 @@ class Translator:
             mod.append(f"interface {g}")
             mod.extend("   " + x for x in wrap_line("module procedure " + ", ".join(specs)))
             mod.append(f"end interface {g}")
+        if self.split:
+            # separate module procedures: interfaces here, bodies in submodules
+            ifaces = []
+            for _, lines, p in chunks:
+                if p is not None and p.sig is not None:
+                    ifaces.extend(self.interface_text(p))
+            if ifaces:
+                mod.append("")
+                mod.append("interface")
+                mod.extend("   " + x for x in ifaces)
+                mod.append("end interface")
+            contains = list(extra)
         helpers = [j2f_helpers.HELPERS[h] for h in sorted(self.helpers)]
         if contains or helpers:
             mod.append("")
@@ -4607,17 +4635,86 @@ class Translator:
             # helpers are used by the main program too
             idx = mod.index("private")
             mod.insert(idx + 2, "public :: " + ", ".join(sorted(self.helpers)))
+        if self.split:
+            files = {f"{self.module_name}.f90": finish_lines(mod)}
+            by_file = {}
+            for file, lines, p in chunks:
+                by_file.setdefault(file, []).append((lines, p))
+            for file, parts in by_file.items():
+                if not any(p is not None for _, p in parts):
+                    continue
+                sub = f"{self.module_name}_{translit(Path(file).stem)}"
+                text = [f"submodule ({self.module_name}) {sub}",
+                        f"! procedures translated from {Path(file).name}", "implicit none", "contains"]
+                for lines, p in parts:
+                    text.extend(as_separate_procedure(lines) if p is not None else lines)
+                text.append("")
+                text.append(f"end submodule {sub}")
+                files[f"{sub}.f90"] = finish_lines(text)
+            if main is not None:
+                files["main.f90"] = finish_lines(main)
+            return files
         out.extend(mod)
         if main is not None:
             out.append("")
             out.extend(main)
-        final = []
-        for line in out:
-            if len(line) > 132 and not line.lstrip().startswith("!"):
-                final.extend(wrap_line(line))
-            else:
-                final.append(line)
-        return "\n".join(final) + "\n"
+        return finish_lines(out)
+
+    def interface_text(self, p):
+        """Interface body of a separate module procedure (for --split)."""
+        dummies, sig, result_line = p.sig
+        prefix = "pure " if getattr(p, "pure", False) else ""
+        if p.elemental and p.kind == "function" and p.family is None:
+            prefix = "elemental "
+        head = f"{prefix}module {p.kind} {p.fname}({', '.join(dummies)}){result_line}"
+        out = wrap_line(head)
+        out.extend(sig)
+        out.append(f"end {p.kind} {p.fname}")
+        return out
+
+    def mark_pure(self, chunks, generics):
+        """Add 'pure' to procedures that can be pure: no I/O, no calls of
+        procedures that are not pure, no type-bound or procedure-argument
+        calls, and (for functions) only intent(in) arguments. A fixed point
+        over the generated code."""
+        cands = {}
+        for k, (_, lines, p) in enumerate(chunks):
+            if p is None or p.family is not None or p.elemental or not lines:
+                continue
+            if any(prm.ty is not None and prm.ty.base == "function" for prm in p.params):
+                continue
+            if p.kind == "function" and any(v == "inout" for v in p.intents.values()):
+                continue
+            body = [ln for ln in lines if not ln.lstrip().startswith("!")]
+            if any(re.match(r"\s*(print|write|read|open|close|stop|go\s*to)\b", ln, re.I) for ln in body):
+                continue
+            cands[p.fname.lower()] = (k, p, body)
+        impure = {h.lower() for h in self.helpers
+                  if not re.match(r"\s*(pure|elemental)\b", j2f_helpers.HELPERS[h])}
+        all_user = {m.fname.lower() for ms in self.procs.values() for m in ms if m.fname}
+        impure |= all_user - set(cands)
+        impure |= {f.stub.lower() for f in self.families.values() if f.stub}
+        impure |= {box_name(ab.fname).lower() + "_push" for ab in self.abstracts.values()}
+        bindings = {f.binding.lower() for f in self.families.values()}
+        changed = True
+        while changed:
+            changed = False
+            for g, specs in generics.items():
+                if g.lower() not in impure and any(s.lower() in impure for s in specs):
+                    impure.add(g.lower())
+                    changed = True
+            for name, (k, p, body) in list(cands.items()):
+                text = "\n".join(body[1:]).lower()
+                calls = set(re.findall(r"\b([a-z]\w*)\s*\(", text)) | set(re.findall(r"\bcall\s+([a-z]\w*)", text))
+                bound = set(re.findall(r"%([a-z]\w*)\s*\(", text))
+                if (calls & impure) or (bound & bindings):
+                    impure.add(name)
+                    del cands[name]
+                    changed = True
+        for name, (k, p, body) in cands.items():
+            p.pure = True
+            lines = chunks[k][1]
+            lines[0] = "pure " + lines[0]
 
     def binding_lines(self, obj):
         if not obj.bindings:
@@ -5223,6 +5320,41 @@ def loop_aliases(body):
     return out
 
 
+def finish_lines(lines, width=132):
+    """Join output lines into text: split long statements with continuations
+    and long comments into several comment lines (Fortran's line limit is
+    132 characters)."""
+    final = []
+    for line in lines:
+        if len(line) <= width:
+            final.append(line)
+        elif line.lstrip().startswith("!"):
+            ind = line[:len(line) - len(line.lstrip())]
+            words = line.lstrip()[1:].split(" ")
+            cur = ind + "!"
+            for w in words:
+                if len(cur) + 1 + len(w) > width and cur.strip() != "!":
+                    final.append(cur)
+                    cur = ind + "!"
+                cur += " " + w if cur.strip() != "!" or w else ""
+            final.append(cur)
+        else:
+            final.extend(wrap_line(line))
+    return "\n".join(final) + "\n"
+
+
+def as_separate_procedure(lines):
+    """A procedure's text as a separate module procedure for a submodule:
+    'function f' -> 'module function f'."""
+    out = list(lines)
+    for k, ln in enumerate(out):
+        m = re.match(r"(\s*)((?:pure |elemental )*)(function|subroutine)\b(.*)", ln)
+        if m:
+            out[k] = f"{m.group(1)}{m.group(2)}module {m.group(3)}{m.group(4)}"
+            break
+    return out
+
+
 def rename_in_lines(lines, old, new):
     pat = re.compile(rf"(?<![%\w]){re.escape(old)}(?!\w)", re.IGNORECASE)
     out = []
@@ -5304,15 +5436,31 @@ def main(argv=None):
                     help="run SCRIPT (default: the source file itself) in Julia and use the "
                          "concrete types Julia inferred for the methods it called; this "
                          "executes the code")
+    ap.add_argument("--split", metavar="DIR",
+                    help="write one Fortran file per Julia file into DIR: a module with the "
+                         "types, constants and procedure interfaces, and a submodule per "
+                         "Julia file with its procedures (plus main.f90 for top-level code)")
+    ap.add_argument("--real-kind", choices=sorted(REAL_KINDS), default="double",
+                    help="kind of real(dp) (Julia Float64 maps to double)")
     args = ap.parse_args(argv)
     julia = find_julia(args.julia)
     tr = Translator(julia, Path(args.source))
     tr.debug = args.debug
     tr.only = args.only
     tr.exclude = args.exclude
+    tr.real_kind = args.real_kind
+    tr.split = bool(args.split)
     if args.infer is not None:
         tr.inferred = infer_types(julia, args.infer or args.source)
     code = tr.translate()
+    if args.split:
+        d = Path(args.split)
+        d.mkdir(parents=True, exist_ok=True)
+        for name, text in code.items():
+            (d / name).write_text(text, encoding="utf-8")
+        print(f"wrote {len(code)} files to {d} ({tr.n_todo} TODO marks); compile in this order: "
+              + " ".join(code), file=sys.stderr)
+        return 0
     if args.stdout:
         sys.stdout.write(code)
     else:

@@ -51,23 +51,37 @@ def same(a, b, rtol=1e-9, atol=1e-12):
     return abs(a - b) <= atol + rtol * max(abs(a), abs(b))
 
 
-def run_one(jl, julia, fc, build, infer=False):
-    name = jl.stem + ("_inferred" if infer else "")
+def run_one(jl, julia, fc, build, infer=False, split=False):
+    name = jl.stem + ("_inferred" if infer else "") + ("_split" if split else "")
     r = subprocess.run([julia, "--startup-file=no", "--history-file=no", str(jl)],
                        capture_output=True, text=True, encoding="utf-8")
     if r.returncode:
         return False, f"julia failed:\n{r.stderr}"
     jout = r.stdout
     tr = j2f.Translator(julia, jl)
+    tr.split = split
     if infer:
         tr.inferred = j2f.infer_types(julia, jl)
     code = tr.translate()
-    f90 = build / f"{name}.f90"
-    f90.write_text(code, encoding="utf-8")
+    if split:
+        d = build / name
+        d.mkdir(exist_ok=True)
+        for f in d.glob("*"):
+            f.unlink()
+        srcs = []
+        for fname, text in code.items():
+            (d / fname).write_text(text, encoding="utf-8")
+            srcs.append(str(d / fname))
+        cwd = d
+    else:
+        f90 = build / f"{name}.f90"
+        f90.write_text(code, encoding="utf-8")
+        srcs = [str(f90)]
+        cwd = build
     exe = build / f"{name}.exe"
     c = subprocess.run([fc, "-std=f2018", "-Wall", "-Wno-unused-variable", "-Wno-maybe-uninitialized",
-                        "-fcheck=all", "-o", str(exe), str(f90)],
-                       capture_output=True, text=True, cwd=build)
+                        "-fcheck=all", "-o", str(exe)] + srcs,
+                       capture_output=True, text=True, cwd=cwd)
     if c.returncode:
         return False, f"compile failed ({tr.n_todo} TODO marks):\n{c.stderr}"
     warn = c.stderr.strip()
@@ -96,18 +110,26 @@ def main():
     ap.add_argument("--julia")
     ap.add_argument("--infer", action="store_true",
                     help="also use Julia's type inference (runs each example for it)")
+    ap.add_argument("--split", action="store_true",
+                    help="also translate with --split (a module plus submodules)")
     args = ap.parse_args()
     julia = j2f.find_julia(args.julia)
     build = HERE / "build"
     build.mkdir(exist_ok=True)
     files = [Path(f) for f in args.files] or sorted((HERE / "examples").glob("*.jl"))
     n_ok = n = 0
+    modes = [(False, False)]
+    if args.infer:
+        modes.append((True, False))
+    if args.split:
+        modes.append((False, True))
     for jl in files:
-        for infer in ([False, True] if args.infer else [False]):
-            ok, msg = run_one(jl.resolve(), julia, args.fc, build, infer)
+        for infer, split in modes:
+            ok, msg = run_one(jl.resolve(), julia, args.fc, build, infer, split)
             n_ok += ok
             n += 1
-            print(f"{'PASS' if ok else 'FAIL'} {jl.name}{' (--infer)' if infer else ''}: {msg}")
+            tag = (" (--infer)" if infer else "") + (" (--split)" if split else "")
+            print(f"{'PASS' if ok else 'FAIL'} {jl.name}{tag}: {msg}")
     print(f"{n_ok}/{n} passed")
     return 0 if n_ok == n else 1
 
