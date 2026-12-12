@@ -262,25 +262,31 @@ BASE_ORDER = {"logical": 0, "integer": 1, "real": 2, "complex": 3}
 
 
 class Ty:
-    __slots__ = ("base", "rank", "dname")
+    """A Fortran type: base type, rank, derived type name, and whether it is
+    polymorphic (class(...)); a polymorphic array is an array of box types."""
+    __slots__ = ("base", "rank", "dname", "poly")
 
-    def __init__(self, base, rank=0, dname=None):
-        self.base, self.rank, self.dname = base, rank, dname
+    def __init__(self, base, rank=0, dname=None, poly=False):
+        self.base, self.rank, self.dname, self.poly = base, rank, dname, poly
 
     def __eq__(self, o):
-        return isinstance(o, Ty) and (self.base, self.rank, self.dname) == (o.base, o.rank, o.dname)
+        return isinstance(o, Ty) and (self.base, self.rank, self.dname, self.poly) == \
+            (o.base, o.rank, o.dname, o.poly)
 
     def __hash__(self):
-        return hash((self.base, self.rank, self.dname))
+        return hash((self.base, self.rank, self.dname, self.poly))
 
     def __repr__(self):
-        return f"Ty({self.base},{self.rank},{self.dname})"
+        return f"Ty({self.base},{self.rank},{self.dname}{',poly' if self.poly else ''})"
 
     def elem(self):
-        return Ty(self.base, 0, self.dname)
+        return Ty(self.base, 0, self.dname, self.poly)
 
     def r(self, rank):
-        return Ty(self.base, rank, self.dname)
+        return Ty(self.base, rank, self.dname, self.poly)
+
+    def mono(self):
+        return Ty(self.base, self.rank, self.dname, False)
 
     @property
     def known(self):
@@ -297,12 +303,40 @@ class Ty:
         if b == "character":
             return "character(len=*)" if dummy else "character(len=:), allocatable"
         if b == "derived":
+            if self.poly:
+                if self.rank > 0:
+                    return f"type({box_name(self.dname)})"
+                return f"class({self.dname})" if dummy else f"class({self.dname}), allocatable"
             return f"type({self.dname})"
         return "real(dp)"
 
 
 REAL, INT, LOG, CPLX, STR = Ty("real"), Ty("integer"), Ty("logical"), Ty("complex"), Ty("character")
 UNK, NONE = Ty("unknown"), Ty("none")
+
+# derived type name -> parent type name, for the types of the program being
+# translated (set by the translator; used to unify types of a hierarchy)
+TYPE_PARENT = {}
+
+
+def box_name(dname):
+    """Name of the box type that holds one polymorphic value of type dname."""
+    return (dname[:-2] if dname.endswith("_t") else dname) + "_box"
+
+
+def type_ancestors(dname):
+    out = [dname]
+    while out[-1] in TYPE_PARENT:
+        out.append(TYPE_PARENT[out[-1]])
+    return out
+
+
+def common_ancestor(d1, d2):
+    a1 = type_ancestors(d1)
+    for d in type_ancestors(d2):
+        if d in a1:
+            return d
+    return None
 
 
 def unify(a, b):
@@ -313,6 +347,12 @@ def unify(a, b):
     if a == b:
         return a
     rank = max(a.rank, b.rank)
+    if a.base == "derived" and b.base == "derived":
+        if a.dname == b.dname:
+            return Ty("derived", rank, a.dname, a.poly or b.poly)
+        anc = common_ancestor(a.dname, b.dname)
+        if anc is not None:
+            return Ty("derived", rank, anc, True)
     if a.base in BASE_ORDER and b.base in BASE_ORDER:
         base = a.base if BASE_ORDER[a.base] >= BASE_ORDER[b.base] else b.base
         if base == "logical":
@@ -435,6 +475,9 @@ class Proc:
         self.grown = set()      # params that need to be allocatable
         self.elemental = False
         self.generic = None     # generic name if one of several methods
+        self.family = None      # Family if this method is a type-bound procedure
+        self.self_type = None   # Fortran type name of its first argument then
+        self.sig = None         # (dummies, signature declarations, result clause)
 
 
 class Struct:
@@ -448,6 +491,36 @@ class Struct:
         self.fname = translit(jname) + "_t"
         self.ftys = {}          # field jname -> Ty
         self.fnames = {}        # field jname -> Fortran name
+        self.parent = None      # Julia name of the abstract supertype, if any
+        self.bindings = []      # (binding name, procedure name)
+
+
+class Abstract:
+    """A Julia abstract type: a Fortran abstract derived type."""
+    def __init__(self, jname, parent, line, file):
+        self.jname = jname
+        self.parent = parent
+        self.line = line
+        self.file = file
+        self.fname = translit(jname) + "_t"
+        self.bindings = []      # (binding name, procedure name)
+        self.push_used = False  # a push helper for its box type is needed
+
+
+class Family:
+    """Methods of one function that dispatch on the first argument's type
+    within one type hierarchy: they become type-bound procedures."""
+    def __init__(self, jname, binding, root):
+        self.jname = jname
+        self.binding = binding  # binding name (also the base procedure name)
+        self.root = root        # Fortran name of the root abstract type
+        self.methods = []       # Procs, each with .self_type
+        self.stub = None        # name of the stub bound at the root, if needed
+        self.dummy_names = []   # forced Fortran dummy names (overrides must match)
+        self.param_tys = []     # unified types of the arguments after the first
+        self.intents = []       # unified intents, by position
+        self.ret_ty = UNK
+        self.rep = None         # method whose signature the stub copies
 
 
 class Var:
@@ -678,6 +751,8 @@ class Translator:
         self.items = []          # top-level items in order: (kind, obj, file, line)
         self.procs = {}          # julia name -> [Proc]
         self.structs = {}        # julia name -> Struct
+        self.abstracts = {}      # julia name -> Abstract
+        self.families = {}       # julia function name -> Family
         self.consts = {}         # julia name -> (fname, node, file, line)
         self.module_name = None
         self.script = []         # (file, line, stmt)
@@ -763,9 +838,18 @@ class Translator:
         elif h in ("using", "import", "export", "public"):
             self.items.append(("comment", "Julia: " + self.source_line(file, line), file, line))
         elif h == "abstract":
-            self.items.append(("todo", "abstract type: map to a Fortran abstract type "
-                               "with type-bound procedures: " + self.source_line(file, line),
-                               file, line))
+            name_node = A(s)[0]
+            parent = None
+            if is_expr(name_node, "<:"):
+                name_node, parent = A(name_node)
+                parent = type_base_name(parent)
+            jname = type_base_name(name_node)
+            if jname is None:
+                self.items.append(("todo", "abstract type: " + self.source_line(file, line), file, line))
+                return
+            ab = Abstract(jname, parent, line, file)
+            self.abstracts[jname] = ab
+            self.items.append(("abstract", ab, file, line))
         elif h == "macrocall":
             m = qname(A(s)[0]) or ""
             if m in ("@doc", "Core.@doc") or m == "@doc":
@@ -865,8 +949,10 @@ class Translator:
     def collect_struct(self, file, s, line):
         mutable, name_node, body = A(s)
         where = {}
+        parent = None
         if is_expr(name_node, "<:"):
-            name_node = A(name_node)[0]
+            name_node, parent = A(name_node)
+            parent = type_base_name(parent)
         if is_expr(name_node, "curly"):
             for w in A(name_node)[1:]:
                 self.add_where(where, w)
@@ -889,6 +975,7 @@ class Translator:
                 inner_ctors = True
         st = Struct(jname, fields, mutable is True, where, line, file)
         st.inner_ctors = inner_ctors
+        st.parent = parent
         self.structs[jname] = st
         self.items.append(("struct", st, file, line))
 
@@ -920,6 +1007,8 @@ class Translator:
                 return Ty("derived", 0, "sparse_csc")
             if s in self.structs:
                 return Ty("derived", 0, self.structs[s].fname)
+            if s in self.abstracts:
+                return Ty("derived", 0, self.abstracts[s].fname, poly=True)
             return None
         if is_expr(n, "curly"):
             base = qname(A(n)[0])
@@ -950,7 +1039,12 @@ class Translator:
                 return self.type_of_typenode(targs[0], where)
             if base in self.structs:
                 return Ty("derived", 0, self.structs[base].fname)
+            if base in self.abstracts:
+                return Ty("derived", 0, self.abstracts[base].fname, poly=True)
             return None
+        if is_expr(n, "<:") and len(A(n)) == 1:
+            # Vector{<:AbstractCone{T}}
+            return self.type_of_typenode(A(n)[0], where)
         if is_expr(n, "."):
             return self.type_of_typenode({"s": qname(n)}, where) if qname(n) else None
         return None
@@ -960,6 +1054,15 @@ class Translator:
         names = set()
         for name, st in self.structs.items():
             names.add(st.fname.lower())
+        for name, ab in self.abstracts.items():
+            names.add(ab.fname.lower())
+            names.add(box_name(ab.fname).lower())
+        # type hierarchy
+        TYPE_PARENT.clear()
+        for st in list(self.structs.values()) + list(self.abstracts.values()):
+            if st.parent in self.abstracts:
+                TYPE_PARENT[st.fname] = self.abstracts[st.parent].fname
+        abstract_fnames = {ab.fname for ab in self.abstracts.values()}
         for name, methods in sorted(self.procs.items(), key=lambda kv: kv[0].startswith("_")):
             base = translit(name.lstrip("_") or name)
             if name.startswith("_") and (base.lower() in names or
@@ -969,12 +1072,37 @@ class Translator:
                 base += "_jl"
             if name.endswith("!") and name[:-1] in self.procs:
                 base += "_inplace"
-            if len(methods) == 1:
-                methods[0].fname = base
-                names.add(base.lower())
+            # methods dispatching on the first argument within a type hierarchy
+            fam_methods, plain = [], []
+            for m in methods:
+                st = self.first_arg_type(m)
+                if st is not None and type_ancestors(st.fname)[-1] in abstract_fnames:
+                    m.self_type = st.fname
+                    m.self_jname = st.jname
+                    fam_methods.append(m)
+                else:
+                    plain.append(m)
+            roots = {type_ancestors(m.self_type)[-1] for m in fam_methods}
+            if len(fam_methods) >= 2 and len(roots) == 1:
+                fam = Family(name, base, roots.pop())
+                fam.methods = fam_methods
+                self.families[name] = fam
+                for m in fam_methods:
+                    m.family = fam
+                    m.fname = f"{base}_{translit(m.self_jname)}"
+                    names.add(m.fname.lower())
+                if not any(m.self_type == fam.root for m in fam_methods):
+                    root_j = next(ab.jname for ab in self.abstracts.values() if ab.fname == fam.root)
+                    fam.stub = f"{base}_{translit(root_j)}"
+                    names.add(fam.stub.lower())
             else:
+                plain = methods
+            if len(plain) == 1:
+                plain[0].fname = base
                 names.add(base.lower())
-                for k, m in enumerate(methods, 1):
+            elif plain:
+                names.add(base.lower())
+                for k, m in enumerate(plain, 1):
                     m.fname = f"{base}_{k}"
                     m.generic = base
                     names.add(m.fname.lower())
@@ -1060,6 +1188,12 @@ class Translator:
             for p in all_procs:
                 self.safe(self.gen_proc, p, False)
             self.safe(self.gen_main, False)
+        if self.families:
+            self.setup_families()
+            for p in all_procs:
+                self.safe(self.gen_proc, p, False)
+            self.safe(self.gen_main, False)
+            self.setup_families()
 
     def safe(self, f, *args):
         try:
@@ -1070,6 +1204,69 @@ class Translator:
             return None
 
     # ---- method lookup
+    def first_arg_type(self, m):
+        """The Struct or Abstract named by the first positional argument's
+        type annotation of method m, or None."""
+        pos = [p for p in m.params if not p.keyword]
+        if not pos or pos[0].tynode is None:
+            return None
+        jn = type_base_name(pos[0].tynode)
+        return self.structs.get(jn) or self.abstracts.get(jn)
+
+    def setup_families(self):
+        """After type analysis: make the signatures of each family's methods
+        agree (an overriding binding must match the overridden one), and
+        record the type-bound procedure bindings of every type."""
+        for fam in self.families.values():
+            ms = fam.methods
+            npos = {len([p for p in m.params if not p.keyword]) for m in ms}
+            rep = next((m for m in ms if m.self_type != fam.root), ms[0])
+            fam.rep = rep
+            kinds = {m.kind for m in ms}
+            if len(npos) != 1 or len(kinds) != 1:
+                fam.mismatch = True
+            n = len(rep.params)
+            fam.dummy_names = []
+            for k, prm in enumerate(rep.params):
+                nm = translit(prm.jname)
+                if nm.lower() in FORTRAN_AVOID:
+                    nm += "_"
+                while nm in fam.dummy_names:
+                    nm += "_"
+                fam.dummy_names.append(nm)
+            fam.param_tys = []
+            fam.intents = []
+            for k in range(n):
+                t, intent = None, "in"
+                for m in ms:
+                    if k < len(m.params):
+                        prm = m.params[k]
+                        if k > 0:
+                            t = unify(t, prm.ty)
+                        if m.intents.get(prm.jname) == "inout":
+                            intent = "inout"
+                fam.param_tys.append(t)
+                fam.intents.append(intent)
+            for m in ms:
+                for k, prm in enumerate(m.params):
+                    if 0 < k < n and fam.param_tys[k] is not None and fam.param_tys[k].known:
+                        prm.ty, prm.declared = fam.param_tys[k], True
+            rt = UNK
+            for m in ms:
+                rt = unify(rt, m.ret_ty)
+            fam.ret_ty = rt
+            for m in ms:
+                m.ret_ty = rt
+        # bindings of each type
+        owners = {st.fname: st for st in list(self.structs.values()) + list(self.abstracts.values())}
+        for o in owners.values():
+            o.bindings = []
+        for fam in self.families.values():
+            for m in fam.methods:
+                owners[m.self_type].bindings.append((fam.binding, m.fname))
+            if fam.stub:
+                owners[fam.root].bindings.append((fam.binding, fam.stub))
+
     def struct_from_fields(self, body, name):
         """The one struct that has every field accessed on variable name, if any."""
         fields = {A(x)[1]["q"]["s"] for x in walk(body)
@@ -1079,10 +1276,28 @@ class Translator:
         cands = [st for st in self.structs.values() if fields <= set(st.ftys)]
         return cands[0] if len(cands) == 1 else None
 
+    def family_target(self, name, t):
+        """If calling name with a first argument of type t dispatches through a
+        type-bound procedure, return the Family, else None."""
+        fam = self.families.get(name)
+        if fam is None or t is None or t.base != "derived" or t.rank != 0:
+            return None
+        return fam if type_ancestors(t.dname)[-1] == fam.root else None
+
     def resolve(self, name, arg_tys, nkw=0):
         methods = self.procs.get(name)
         if not methods:
             return None
+        fam = self.families.get(name)
+        if fam is not None:
+            if arg_tys and self.family_target(name, arg_tys[0]):
+                for d in type_ancestors(arg_tys[0].dname):
+                    for m in fam.methods:
+                        if m.self_type == d:
+                            return m
+                return fam.rep or fam.methods[0]
+            plain = [m for m in methods if m.family is None]
+            methods = plain or methods
         if len(methods) == 1:
             return methods[0]
         best, best_score = None, -1
@@ -1107,13 +1322,21 @@ class Translator:
     # ---- procedure generation
     def new_ctx(self, p, final):
         ctx = Ctx(self, p, final)
-        for prm in p.params:
+        fam = p.family
+        for k, prm in enumerate(p.params):
             t = prm.ty if prm.declared else (prm.callsite or prm.callsite_prev or prm.ty)
             v = ctx.var(prm.jname, t if t is not None else UNK, role="param")
             if prm.default is not None or prm.keyword:
                 v.optional = True
             if is_sym(prm.default, "nothing"):
                 v.nothing_default = True
+            if fam is not None:
+                if k == 0:
+                    # passed-object dummy: class(<its own type>)
+                    v.ty = Ty("derived", 0, p.self_type, poly=True)
+                if k < len(fam.dummy_names):
+                    v.fname = fam.dummy_names[k]
+                    ctx.lower.add(v.fname.lower())
         return ctx
 
     def gen_proc(self, p, final):
@@ -1168,6 +1391,10 @@ class Translator:
         p.grown = {prm.jname for prm in p.params if prm.jname in grown}
         for prm in p.params:
             p.intents[prm.jname] = "inout" if prm.jname in mut else "in"
+        if p.family is not None and p.family.intents:
+            for k, prm in enumerate(p.params):
+                if k < len(p.family.intents) and p.family.intents[k] == "inout":
+                    p.intents[prm.jname] = "inout"
         if p.kind == "function":
             rv = ctx.vars[p.result_jname] if p.result_jname else ctx.vars["#res"]
             if rv.ty.known:
@@ -1187,17 +1414,22 @@ class Translator:
         out = []
         dummies = []
         decls = []
+        sig = []        # declarations of the dummies and the result only
         prologue = []
-        for prm in p.params:
+        fam = p.family
+        for k, prm in enumerate(p.params):
             v = ctx.vars[prm.jname]
             dname = v.fname
             optional = v.optional
             local_copy = (optional and not v.nothing_default) or prm.jname in p.rebound
             if local_copy:
                 # the dummy keeps the Julia name (for keyword calls); the body uses a copy
-                dname = translit(prm.jname)
-                if dname.lower() in FORTRAN_AVOID:
-                    dname += "_"
+                if fam is not None and k < len(fam.dummy_names):
+                    dname = fam.dummy_names[k]
+                else:
+                    dname = translit(prm.jname)
+                    if dname.lower() in FORTRAN_AVOID:
+                        dname += "_"
                 if dname == v.fname:
                     v.fname = ctx.unique(dname + "_")
                     body_lines = rename_in_lines(body_lines, dname, v.fname)
@@ -1213,8 +1445,9 @@ class Translator:
             if local_copy:
                 intent = "in"
             alloc = prm.jname in p.grown
-            decls.append("   " + decl_line(ty, dname, intent=intent, optional=optional,
-                                           dummy=True, alloc=alloc))
+            dl = "   " + decl_line(ty, dname, intent=intent, optional=optional, dummy=True, alloc=alloc)
+            decls.append(dl)
+            sig.append(dl)
             if local_copy:
                 lv = Var(prm.jname, v.fname, ty, "local")
                 lv.alloc = ty.rank > 0
@@ -1237,17 +1470,24 @@ class Translator:
         if p.kind == "function":
             rv = ctx.vars[p.result_jname] if p.result_jname else ctx.vars["#res"]
             rt = rv.ty if rv.ty.known else REAL
-            decls.append("   " + decl_line(rt, rv.fname, alloc=rt.rank > 0))
+            if fam is not None and fam.ret_ty.known:
+                rt = fam.ret_ty
+            dl = "   " + decl_line(rt, rv.fname, alloc=rt.rank > 0)
+            decls.append(dl)
+            sig.append(dl)
             result_line = f" result({rv.fname})"
         if p.n_out:
             for k, nm in enumerate(p.out_names):
                 v = ctx.vars[nm] if nm is not None else ctx.vars[f"#out{k}"]
                 dummies.append(v.fname)
                 t = v.ty if v.ty.known else REAL
-                decls.append("   " + decl_line(t, v.fname, intent="out", alloc=t.rank > 0, dummy=True))
+                dl = "   " + decl_line(t, v.fname, intent="out", alloc=t.rank > 0, dummy=True)
+                decls.append(dl)
+                sig.append(dl)
+        p.sig = (list(dummies), sig, result_line)
         for jn in ctx.order:
             v = ctx.vars[jn]
-            if v.role in ("param", "result", "out"):
+            if v.role in ("param", "result", "out", "assoc"):
                 continue
             t = v.ty
             if not t.known:
@@ -1257,7 +1497,7 @@ class Translator:
                 continue
             decls.append("   " + decl_line(t, v.fname, alloc=t.rank > 0))
         prefix = ""
-        if p.elemental and p.kind == "function":
+        if p.elemental and p.kind == "function" and fam is None:
             prefix = "elemental "
         head = f"{prefix}{p.kind} {p.fname}({', '.join(dummies)}){result_line}"
         out.extend(wrap_line(head))
@@ -1298,7 +1538,7 @@ class Translator:
         for jn in ctx.order:
             v = ctx.vars[jn]
             t = v.ty
-            if t.base == "type":
+            if t.base == "type" or v.role == "assoc":
                 continue
             if not t.known:
                 out.append(f"   ! j2f: type of {jn.lstrip('#')} not inferred, assumed real(dp)")
@@ -1456,8 +1696,65 @@ class Translator:
         ctx.emit("end if")
         return t.fname
 
+    def isa_chain(self, ctx, s):
+        """If s is 'if x isa T1 ... elseif x isa T2 ... [else ...] end' with one
+        polymorphic variable x, return (var, [(Ty, block)], else_block)."""
+        branches = []
+        var = None
+        node = s
+        while True:
+            c = A(node)[0]
+            if is_expr(c, "block"):
+                rs = real_stmts(c)
+                c = rs[-1] if rs else c
+            if call_name(c) != "isa" or len(A(c)) != 3 or not is_sym(A(c)[1]):
+                return None
+            vname = A(c)[1]["s"]
+            if var is None:
+                var = vname
+            elif vname != var:
+                return None
+            jt = type_base_name(A(c)[2])
+            obj = self.structs.get(jt) or self.abstracts.get(jt)
+            if obj is None:
+                return None
+            branches.append((Ty("derived", 0, obj.fname, poly=jt in self.abstracts), A(node)[1]))
+            if len(A(node)) < 3:
+                return var, branches, None
+            nxt = A(node)[2]
+            if is_expr(nxt, "elseif"):
+                node = nxt
+                continue
+            return var, branches, nxt
+
+    def select_type(self, ctx, chain):
+        var, branches, els = chain
+        v = ctx.vars[var]
+        saved = v.ty
+        ctx.emit(f"select type ({v.fname})")
+        for ty, blk in branches:
+            ctx.emit(f"{'class' if ty.poly else 'type'} is ({ty.dname})")
+            ctx.ind += 1
+            v.ty = ty
+            self.block(ctx, blk)
+            v.ty = saved
+            ctx.ind -= 1
+        if els is not None:
+            ctx.emit("class default")
+            ctx.ind += 1
+            self.block(ctx, els)
+            ctx.ind -= 1
+        ctx.emit("end select")
+
     def if_stmt(self, ctx, s, kw="if"):
         a = A(s)
+        if kw == "if":
+            chain = self.isa_chain(ctx, s)
+            if chain is not None:
+                v = ctx.vars.get(chain[0])
+                if v is not None and v.ty.poly:
+                    self.select_type(ctx, chain)
+                    return
         if needs_short_circuit(a[0]):
             if kw != "if":
                 # else if with a short-circuit condition: nest it in the else branch
@@ -1576,48 +1873,65 @@ class Translator:
     def for_loop(self, ctx, s):
         spec, body = A(s)
         specs = [x for x in A(spec) if not is_line(x)] if is_expr(spec, "block") else [spec]
-        opened = 0
+        closers = []
         pre = []
         for sp in specs:
             if not is_expr(sp, "=", "in"):
                 ctx.todo("unsupported loop: " + ctx.source_line())
                 continue
             var, it = A(sp)
-            n = self.loop_header(ctx, var, it, pre)
-            opened += n
+            closers.extend(self.loop_header(ctx, var, it, pre))
         ctx.loop_depth += 1
         for line in pre:
             ctx.emit(line)
         self.block(ctx, body)
         ctx.loop_depth -= 1
-        for _ in range(opened):
+        for c in reversed(closers):
             ctx.ind -= 1
-            ctx.emit("end do")
+            ctx.emit(c)
+
+    def bind_element(self, ctx, jname, arr, idx, pre, closers):
+        """Make loop variable jname refer to element idx of array arr. Elements
+        of derived types are bound with associate, so that changes made
+        through the loop variable reach the array, as with Julia's references;
+        other elements are copied."""
+        if arr.ty.base == "derived":
+            sel = f"{arr.code}({idx})" + ("%x" if arr.ty.poly else "")
+            v = ctx.var(jname, arr.ty.elem(), role="assoc")
+            v.role = "assoc"
+            ctx.emit(f"associate ({v.fname} => {sel})")
+            ctx.ind += 1
+            closers.append("end associate")
+        else:
+            xv = ctx.var(jname, arr.ty.elem() if arr.ty.known else UNK)
+            pre.append(f"{xv.fname} = {arr.code}({idx})")
 
     def loop_header(self, ctx, var, it, pre):
-        """Open one or more do loops for 'var in it'; return how many were opened."""
+        """Open do loops (and associate blocks) for 'var in it'; return the
+        statements that close them, innermost last."""
+        closers = []
         if is_expr(var, "tuple") and call_name(it) == "enumerate" and len(A(var)) == 2 \
                 and all(is_sym(v) for v in A(var)):
             k, x = A(var)
             arr = self.expr(ctx, A(it)[1])
             kv = ctx.var(k["s"], INT, role="loop")
-            xv = ctx.var(x["s"], arr.ty.elem())
             ctx.emit(f"do {kv.fname} = 1, size({arr.code})")
             ctx.ind += 1
-            pre.append(f"{xv.fname} = {arr.code}({kv.fname})")
-            return 1
+            closers.append("end do")
+            self.bind_element(ctx, x["s"], arr, kv.fname, pre, closers)
+            return closers
         if is_expr(var, "tuple") and call_name(it) == "zip" and all(is_sym(v) for v in A(var)):
             arrs = [self.expr(ctx, a) for a in A(it)[1:]]
             iv = ctx.tmp(INT, "i")
             ctx.emit(f"do {iv.fname} = 1, size({arrs[0].code})")
             ctx.ind += 1
+            closers.append("end do")
             for v, arr in zip(A(var), arrs):
-                xv = ctx.var(v["s"], arr.ty.elem())
-                pre.append(f"{xv.fname} = {arr.code}({iv.fname})")
-            return 1
+                self.bind_element(ctx, v["s"], arr, iv.fname, pre, closers)
+            return closers
         if not is_sym(var):
             ctx.todo("unsupported loop variable: " + ctx.source_line())
-            return 0
+            return closers
         rng = self.range_bounds(ctx, it)
         if rng is not None:
             lo, hi, step = rng
@@ -1626,22 +1940,23 @@ class Translator:
                 ctx.todo(f"loop variable {var['s']} is not an integer")
             ctx.emit(f"do {v.fname} = {lo}, {hi}" + (f", {step}" if step not in (None, "1") else ""))
             ctx.ind += 1
-            return 1
+            closers.append("end do")
+            return closers
         # iterate over the elements of an array
         arr = self.expr(ctx, it)
         if arr.ty.rank >= 1 or not arr.ty.known:
             iv = ctx.tmp(INT, "i")
-            xv = ctx.var(var["s"], arr.ty.elem() if arr.ty.known else UNK)
             if arr.ty.rank > 1:
                 ctx.todo("loop over the elements of a multidimensional array")
             if not is_simple_designator(arr.code):
                 ctx.todo("loop over an expression: " + jstr(it))
             ctx.emit(f"do {iv.fname} = 1, size({arr.code})")
             ctx.ind += 1
-            pre.append(f"{xv.fname} = {arr.code}({iv.fname})")
-            return 1
+            closers.append("end do")
+            self.bind_element(ctx, var["s"], arr, iv.fname, pre, closers)
+            return closers
         ctx.todo("unsupported loop: " + ctx.source_line())
-        return 0
+        return closers
 
     def range_bounds(self, ctx, it):
         """(lo, hi, step) strings for an integer range expression, else None."""
@@ -1701,6 +2016,8 @@ class Translator:
         if is_sym(lhs) or is_expr(lhs, "."):
             if self.alloc_assign(ctx, lhs, rhs):
                 return
+            if self.box_array_assign(ctx, lhs, rhs):
+                return
         if is_expr(rhs, "if") and not broadcast:
             target = self.lhs(ctx, lhs, None)
             if target is not None:
@@ -1728,6 +2045,16 @@ class Translator:
         e = self.expr(ctx, rhs)
         t = self.lhs(ctx, lhs, e.ty, broadcast=broadcast)
         if t is None:
+            return
+        if t.ty.poly and t.ty.rank == 0 and e.ty.base == "derived" and not broadcast:
+            # polymorphic target: (re)allocate it with the value's dynamic type
+            v = ctx.vars.get(lhs["s"]) if is_sym(lhs) else None
+            if v is not None and v.role in ("param", "assoc"):
+                ctx.todo(f"assignment to the polymorphic argument {jstr(lhs)}")
+                ctx.emit(f"{t.code} = {e.code}")
+                return
+            ctx.emit(f"if (allocated({t.code})) deallocate({t.code})")
+            ctx.emit(f"allocate({t.code}, source={e.code})")
             return
         if not broadcast and is_sym(lhs) and e.ty.rank > 0 and (
                 is_sym(rhs) or call_name(rhs) in ("view", "reshape", "vec", "transpose")
@@ -1803,8 +2130,8 @@ class Translator:
                         outs.append(tv.fname)
                     else:
                         outs.append(self.lhs(ctx, t, oty).code)
-                args = self.call_args(ctx, m, pos, kw, arg_es)
-                ctx.emit(wrap_call(f"call {m.fname}", args + outs))
+                callee, args, m = self.proc_call(ctx, cn, pos, kw, arg_es)
+                ctx.emit(wrap_call(f"call {callee}", args + outs))
                 return
             ctx.todo(f"{cn} does not return {len(targets)} values")
         if is_expr(rhs, "tuple") and len(A(rhs)) == len(targets):
@@ -1905,6 +2232,52 @@ class Translator:
     def int_like_codes(self):
         return set()
 
+    def typed_vect(self, ctx, n):
+        """Julia parses T[a, b] as indexing; return it as a typed_vect node if
+        the base names a type rather than a variable."""
+        if not is_expr(n, "ref"):
+            return n
+        b = A(n)[0]
+        where = ctx.proc.where if ctx.proc else {}
+        if is_sym(b) and b["s"] not in ctx.vars and (
+                b["s"] in self.structs or b["s"] in self.abstracts or b["s"] in where
+                or b["s"] in FLOAT_NAMES or b["s"] in INT_NAMES or b["s"] in ("Bool", "String")):
+            return {"h": "typed_vect", "a": A(n)}
+        if is_expr(b, "curly") and type_base_name(b) in (set(self.structs) | set(self.abstracts)):
+            return {"h": "typed_vect", "a": A(n)}
+        return n
+
+    def box_array_assign(self, ctx, lhs, rhs):
+        """x = Shape[Circle(1.0), Rect(2.0, 3.0)] (or an untyped vector whose
+        elements have different types of one hierarchy): allocate an array of
+        boxes and each element with its own dynamic type."""
+        where = ctx.proc.where if ctx.proc else {}
+        rhs = self.typed_vect(ctx, rhs)
+        if is_expr(rhs, "typed_vect"):
+            et = self.type_of_typenode(A(rhs)[0], where)
+            items = A(rhs)[1:]
+            if et is None or not (et.base == "derived" and et.poly):
+                return False
+            es = [self.expr(ctx, x) for x in items]
+        elif is_expr(rhs, "vect") and A(rhs):
+            es = [self.expr(ctx, x) for x in A(rhs)]
+            et = UNK
+            for e in es:
+                et = unify(et, e.ty)
+            if not (et.base == "derived" and et.poly and et.rank == 0):
+                return False
+        else:
+            return False
+        target = self.lhs(ctx, lhs, et.r(1))
+        if target is None:
+            return False
+        if ctx.loop_depth > 0 or (is_sym(lhs) and ctx.vars[lhs["s"]].role == "param"):
+            ctx.emit(f"if (allocated({target.code})) deallocate({target.code})")
+        ctx.emit(f"allocate({target.code}({len(es)}))")
+        for k, e in enumerate(es, 1):
+            ctx.emit(f"allocate({target.code}({k})%x, source={e.code})")
+        return True
+
     def is_type_node(self, n, where):
         if is_sym(n):
             s = n["s"]
@@ -1953,6 +2326,14 @@ class Translator:
             a, b = self.expr(ctx, pos[0]), self.expr(ctx, pos[1])
             ctx.emit(f"{a.code} = {b.code}")
             return
+        if name == "push!" and len(pos) >= 2 and self.expr(ctx, pos[0]).ty.poly:
+            a = self.expr(ctx, pos[0])
+            ab = next((x for x in self.abstracts.values() if x.fname == a.ty.dname), None)
+            if ab is not None:
+                ab.push_used = True
+            for x in pos[1:]:
+                ctx.emit(f"call {box_name(a.ty.dname)}_push({a.code}, {self.expr(ctx, x).code})")
+            return
         if name == "push!" and len(pos) >= 2:
             a = self.expr(ctx, pos[0])
             vals = [convert_to(self.expr(ctx, x), a.ty.elem()).code for x in pos[1:]]
@@ -1985,9 +2366,7 @@ class Translator:
         if name == "flush":
             return
         if name in self.procs:
-            arg_es = [self.expr(ctx, a) for a in pos]
-            m = self.resolve(name, [e.ty for e in arg_es], len(kw))
-            args = self.call_args(ctx, m, pos, kw, arg_es)
+            callee, args, m = self.proc_call(ctx, name, pos, kw)
             if m.kind == "subroutine":
                 if m.n_out:
                     outs = []
@@ -1995,11 +2374,11 @@ class Translator:
                         oty = m.out_tys[k] if k < len(m.out_tys) else UNK
                         outs.append(ctx.tmp(oty, "discard").fname)
                     args = args + outs
-                ctx.emit(wrap_call(f"call {m.fname}", args))
+                ctx.emit(wrap_call(f"call {callee}", args))
             else:
                 rt = m.ret_ty if m.ret_ty.known else REAL
                 d = ctx.tmp(rt, "discard")
-                ctx.emit(wrap_call(f"{d.fname} = {m.fname}", args, paren_args=True))
+                ctx.emit(wrap_call(f"{d.fname} = {callee}", args, paren_args=True))
             return
         if name in self.structs:
             return
@@ -2187,9 +2566,22 @@ class Translator:
                 return self.field(ctx, n)
             return self.broadcast_call(ctx, n)
         if h == "ref":
+            tv = self.typed_vect(ctx, n)
+            if tv is not n:
+                return self.expr(ctx, tv)
             return self.index(ctx, n)
         if h == "vect":
             return self.array_lit(ctx, A(n))
+        if h == "typed_vect":
+            where = ctx.proc.where if ctx.proc else {}
+            et = self.type_of_typenode(A(n)[0], where)
+            if et is not None and et.base in ("real", "integer", "logical", "complex") and et.rank == 0:
+                es = [convert_to(self.expr(ctx, x), et) for x in A(n)[1:]]
+                if not es:
+                    return E(f"[{et.decl()} ::]", et.r(1))
+                return E(wrap_list([e.code for e in es]), et.r(1))
+            ctx.todo(f"typed array literal {jstr(A(n)[0])}[...] outside an assignment")
+            return E("j2f_todo_typed_vect", et.r(1) if et else UNK)
         if h in ("vcat", "hcat", "typed_vcat", "typed_hcat"):
             return self.matrix_lit(ctx, n)
         if h in ("comprehension", "generator"):
@@ -2364,6 +2756,8 @@ class Translator:
             if len(out) == 1 and ":" not in out[0]:
                 return E(f"{base.code}({out[0]}:{out[0]})", STR)
         code = f"{base.code}({', '.join(out)})"
+        if base.ty.poly and base.ty.rank >= 1 and res_rank == 0:
+            code += "%x"     # element of an array of boxes
         if mask is not None:
             if len(idx) > 1:
                 ctx.todo("logical mask with several indices")
@@ -2548,21 +2942,38 @@ class Translator:
         ctx.todo(f"unknown function {name}")
         return E(f"{translit(name)}({', '.join(e.code for e in es)})", UNK)
 
-    def user_call(self, ctx, name, pos, kw):
-        arg_es = [self.expr(ctx, a) for a in pos]
+    def proc_call(self, ctx, name, pos, kw, arg_es=None):
+        """Callee and arguments for a call of translated procedure name:
+        ('obj%binding', args without obj, method) for a type-bound call,
+        else ('procedure', args, method)."""
+        if arg_es is None:
+            arg_es = [self.expr(ctx, a) for a in pos]
         m = self.resolve(name, [e.ty for e in arg_es], len(kw))
         args = self.call_args(ctx, m, pos, kw, arg_es)
+        fam = self.family_target(name, arg_es[0].ty) if arg_es else None
+        if fam is not None:
+            obj = arg_es[0]
+            if is_simple_designator(obj.code):
+                return f"{obj.code}%{fam.binding}", args[1:], m
+            if not obj.ty.poly and m.self_type == obj.ty.dname:
+                return m.fname, args, m     # a value of a concrete type: call its method
+            ctx.todo(f"type-bound call of {name} on an expression: assign it to a variable first")
+            return f"{obj.code}%{fam.binding}", args[1:], m
+        return (m.generic or m.fname), args, m
+
+    def user_call(self, ctx, name, pos, kw):
+        arg_es = [self.expr(ctx, a) for a in pos]
+        callee, args, m = self.proc_call(ctx, name, pos, kw, arg_es)
         if m.kind == "subroutine":
             if m.ret_param is not None:
                 ctx.todo(f"{name} mutates its argument; call it as a statement")
                 return E(arg_es[m.ret_param].code if m.ret_param < len(arg_es) else "j2f_todo",
                          arg_es[m.ret_param].ty if m.ret_param < len(arg_es) else UNK)
             ctx.todo(f"{name} is a subroutine (it returns several values or none)")
-        rt = m.ret_ty
+        rt = m.family.ret_ty if m.family is not None and m.family.ret_ty.known else m.ret_ty
         if m.elemental and arg_es:
             rt = rt.r(max([rt.rank] + [e.ty.rank for e in arg_es]))
-        call_name_f = m.generic or m.fname
-        return E(wrap_call(call_name_f, args, paren_args=True, single=True), rt)
+        return E(wrap_call(callee, args, paren_args=True, single=True), rt)
 
     def filled(self, ctx, elem, dims_nodes, value):
         dims = self.dims_list(ctx, dims_nodes)
@@ -3228,13 +3639,13 @@ class Translator:
                 contains.extend(text)
                 if obj.generic:
                     generics.setdefault(obj.generic, []).append(obj.fname)
-            elif kind == "struct":
+            elif kind in ("struct", "abstract"):
                 pre = []
                 for _, txt in self.comments.take(file, 0, line):
                     pre.extend(fortran_comment_lines(txt))
                 decl_lines.append("")
                 decl_lines.extend(pre)
-                decl_lines.extend(self.struct_text(obj))
+                decl_lines.extend(self.struct_text(obj) if kind == "struct" else self.abstract_text(obj))
             elif kind == "const":
                 fn, node, f2, l2 = self.consts[obj]
                 for _, txt in self.comments.take(file, 0, line):
@@ -3261,6 +3672,19 @@ class Translator:
                 self.n_todo += 1
                 (contains if contains else decl_lines).append(f"! TODO(j2f): {obj}")
         main = self.gen_main(final=True)
+        for fam in self.families.values():
+            if fam.stub:
+                contains.append("")
+                contains.extend(self.stub_text(fam))
+            if getattr(fam, "mismatch", False):
+                self.n_todo += 1
+                contains.append(f"! TODO(j2f): the methods of {fam.jname} differ in number of "
+                                f"arguments or in being functions/subroutines; type-bound "
+                                f"procedures need matching signatures")
+        for ab in self.abstracts.values():
+            if ab.push_used:
+                contains.append("")
+                contains.extend(self.push_helper(ab))
         has_module = bool(contains or decl_lines or self.helpers or self.uses_sparse or self.uses_pi
                           or self.uses_ieee)
         if main is not None and not has_module:
@@ -3281,6 +3705,13 @@ class Translator:
             public.append("sparse_csc")
         for st in self.structs.values():
             public.append(st.fname)
+        for ab in self.abstracts.values():
+            public.extend([ab.fname, box_name(ab.fname)])
+            if ab.push_used:
+                public.append(box_name(ab.fname) + "_push")
+        for fam in self.families.values():
+            if fam.stub:
+                public.append(fam.stub)
         for jn, c in self.consts.items():
             public.append(c[0])
         for name, methods in self.procs.items():
@@ -3321,8 +3752,65 @@ class Translator:
                 final.append(line)
         return "\n".join(final) + "\n"
 
+    def binding_lines(self, obj):
+        if not obj.bindings:
+            return []
+        out = ["contains"]
+        for b, proc in obj.bindings:
+            out.append(f"   procedure :: {b} => {proc}")
+        return out
+
+    def abstract_text(self, ab):
+        ext = f", extends({TYPE_PARENT[ab.fname]})" if ab.fname in TYPE_PARENT else ""
+        out = [f"type, abstract{ext} :: {ab.fname}"]
+        out.extend(self.binding_lines(ab))
+        out.append(f"end type {ab.fname}")
+        bx = box_name(ab.fname)
+        out.append("")
+        out.append(f"type :: {bx}")
+        out.append(f"   ! one element of a Julia Vector{{{ab.jname}}}")
+        out.append(f"   class({ab.fname}), allocatable :: x")
+        out.append(f"end type {bx}")
+        return out
+
+    def push_helper(self, ab):
+        bx = box_name(ab.fname)
+        return f"""\
+subroutine {bx}_push(a, x)
+   ! Julia push!(a, x) for a Vector{{{ab.jname}}}
+   type({bx}), allocatable, intent(inout) :: a(:)
+   class({ab.fname}), intent(in) :: x
+   type({bx}), allocatable :: tmp(:)
+   integer :: i, n
+   n = 0
+   if (allocated(a)) n = size(a)
+   allocate(tmp(n + 1))
+   do i = 1, n
+      call move_alloc(a(i)%x, tmp(i)%x)
+   end do
+   allocate(tmp(n + 1)%x, source=x)
+   call move_alloc(tmp, a)
+end subroutine {bx}_push""".split("\n")
+
+    def stub_text(self, fam):
+        rep = fam.rep
+        if rep is None or rep.sig is None:
+            self.n_todo += 1
+            return [f"! TODO(j2f): default method {fam.stub} for {fam.jname} not generated"]
+        dummies, sig, result_line = rep.sig
+        sig = list(sig)
+        if sig:
+            sig[0] = sig[0].replace(f"class({rep.self_type})", f"class({fam.root})")
+        out = [f"{rep.kind} {fam.stub}({', '.join(dummies)}){result_line}",
+               f"   ! default for types with no method of Julia function {fam.jname}"]
+        out.extend(sig)
+        out.append(f'   error stop "{fam.jname}: no method for this type"')
+        out.append(f"end {rep.kind} {fam.stub}")
+        return out
+
     def struct_text(self, st):
-        out = [f"type :: {st.fname}"]
+        ext = f", extends({TYPE_PARENT[st.fname]})" if st.fname in TYPE_PARENT else ""
+        out = [f"type{ext} :: {st.fname}"]
         for fj, tn in st.fields:
             t = st.ftys[fj]
             fn = st.fnames[fj]
@@ -3334,6 +3822,7 @@ class Translator:
         if getattr(st, "inner_ctors", False):
             out.append("   ! TODO(j2f): inner constructor(s) not translated")
             self.n_todo += 1
+        out.extend(self.binding_lines(st))
         out.append(f"end type {st.fname}")
         return out
 
@@ -3366,6 +3855,19 @@ def needs_short_circuit(n):
                 or field_access(x) for x in walk(b))
     tests_nothing = any(is_sym(x, "nothing") or call_name(x) == "isnothing" for x in walk(a))
     return risky or tests_nothing
+
+
+def type_base_name(n):
+    """Name of a type expression without its parameters: Cone{T} -> 'Cone'."""
+    if is_sym(n):
+        return n["s"]
+    if is_expr(n, "curly"):
+        return type_base_name(A(n)[0])
+    if is_expr(n, "."):
+        return qname(n)
+    if is_expr(n, "<:") and len(A(n)) == 1:
+        return type_base_name(A(n)[0])
+    return None
 
 
 def make_param(a, keyword=False):
@@ -3587,7 +4089,43 @@ def mutation_info(body, tr):
                 b, _ = lhs_base(pos[0])
                 if b:
                     mutated.add(b)
+    # a loop variable bound to the elements of an array (for s in shapes) is
+    # an alias: changing an element through it changes the array
+    aliases = loop_aliases(body)
+    changed = True
+    while changed:
+        changed = False
+        for var, target in aliases:
+            if var in mutated and target not in mutated:
+                mutated.add(target)
+                changed = True
     return mutated, rebound, grown
+
+
+def loop_aliases(body):
+    """(loop variable, array variable) pairs of element loops."""
+    out = []
+    for x in walk(body):
+        if not is_expr(x, "for"):
+            continue
+        spec = A(x)[0]
+        specs = real_stmts(spec) if is_expr(spec, "block") else [spec]
+        for sp in specs:
+            if not is_expr(sp, "=", "in"):
+                continue
+            var, it = A(sp)
+            if is_sym(var):
+                b, _ = lhs_base(it)
+                if b:
+                    out.append((var["s"], b))
+            elif is_expr(var, "tuple") and call_name(it) in ("zip", "enumerate"):
+                arrs = A(it)[1:]
+                vs = A(var)[1:] if call_name(it) == "enumerate" else A(var)
+                for v, arr in zip(vs, arrs):
+                    b, _ = lhs_base(arr)
+                    if is_sym(v) and b:
+                        out.append((v["s"], b))
+    return out
 
 
 def rename_in_lines(lines, old, new):
