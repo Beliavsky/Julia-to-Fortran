@@ -758,6 +758,8 @@ class Translator:
         self.abstracts = {}      # julia name -> Abstract
         self.families = {}       # julia function name -> Family
         self.type_aliases = {}   # julia name -> type expression (const T = Float64)
+        self.param_aliases = {}  # julia name -> (parameter names, type expression)
+        self.sole_impl = {}      # abstract type name -> its only concrete struct name
         self.lambda_procs = {}   # id of an anonymous function node -> Proc made from it
         self.inferred = {}       # function name -> entries from jl_infer_types.jl (--infer)
         self.infer_script = None  # --infer: script to run for Julia's inferred types
@@ -841,7 +843,13 @@ class Translator:
             self.collect_struct(file, s, line)
         elif h == "const":
             inner = A(s)[0]
-            if is_expr(inner, "=") and is_sym(A(inner)[0]) and self.is_type_expr(A(inner)[1]):
+            if is_expr(inner, "=") and is_expr(A(inner)[0], "curly") and is_sym(A(A(inner)[0])[0]):
+                # const Option{T} = Union{Nothing,T}: a parametric type alias
+                lhs = A(inner)[0]
+                params = [type_base_name(x) for x in A(lhs)[1:]]
+                self.param_aliases[A(lhs)[0]["s"]] = (params, A(inner)[1])
+                self.items.append(("comment", "Julia type alias: " + self.source_line(file, line), file, line))
+            elif is_expr(inner, "=") and is_sym(A(inner)[0]) and self.is_type_expr(A(inner)[1]):
                 # const DefaultFloat = Float64: a type alias
                 self.type_aliases[A(inner)[0]["s"]] = A(inner)[1]
                 self.items.append(("comment", "Julia type alias: " + self.source_line(file, line), file, line))
@@ -1095,6 +1103,27 @@ class Translator:
             self.collect_function(file, f, fl, ctor_of=st)
 
     # ---- types
+    def abstract_ty(self, jname):
+        """Type of a value declared with an abstract type: the concrete type
+        if the package has only one implementation of it, else polymorphic."""
+        if jname in self.sole_impl:
+            return Ty("derived", 0, self.structs[self.sole_impl[jname]].fname)
+        return Ty("derived", 0, self.abstracts[jname].fname, poly=True)
+
+    def find_sole_implementations(self):
+        """Abstract types with exactly one concrete struct below them."""
+        parent = {}
+        for st in list(self.structs.values()) + list(self.abstracts.values()):
+            if st.parent:
+                parent[st.jname] = st.parent
+        below = {}
+        for st in self.structs.values():
+            p = st.parent
+            while p in self.abstracts:
+                below.setdefault(p, []).append(st.jname)
+                p = parent.get(p)
+        self.sole_impl = {a: ss[0] for a, ss in below.items() if len(set(ss)) == 1}
+
     def type_of_typenode(self, n, where):
         """Ty for a Julia type expression, or None if unknown."""
         if n is None:
@@ -1128,11 +1157,14 @@ class Translator:
             if s in self.structs:
                 return Ty("derived", 0, self.structs[s].fname)
             if s in self.abstracts:
-                return Ty("derived", 0, self.abstracts[s].fname, poly=True)
+                return self.abstract_ty(s)
             return None
         if is_expr(n, "curly"):
             base = qname(A(n)[0])
             targs = A(n)[1:]
+            if base in self.param_aliases:
+                ps, body = self.param_aliases[base]
+                return self.type_of_typenode(substitute(body, dict(zip(ps, targs))), where)
             if base in VEC_NAMES | MAT_NAMES:
                 # StaticArrays put the sizes first: SVector{3,T}, MMatrix{3,3,T,9}
                 eargs = [t for t in targs if not is_int(t)]
@@ -1163,7 +1195,7 @@ class Translator:
             if base in self.structs:
                 return Ty("derived", 0, self.structs[base].fname)
             if base in self.abstracts:
-                return Ty("derived", 0, self.abstracts[base].fname, poly=True)
+                return self.abstract_ty(base)
             return None
         if is_expr(n, "<:") and len(A(n)) == 1:
             # Vector{<:AbstractCone{T}}
@@ -1174,6 +1206,7 @@ class Translator:
 
     # ---- analysis
     def setup(self):
+        self.find_sole_implementations()
         names = set()
         for name, st in self.structs.items():
             names.add(st.fname.lower())
@@ -1335,7 +1368,7 @@ class Translator:
             # Any, Number, AbstractArray ... say nothing: leave the type to a
             # concrete specialization or to the other rules
             if name in self.abstracts:
-                return Ty("derived", 0, self.abstracts[name].fname, poly=True)
+                return self.abstract_ty(name)
             if name in ("AbstractFloat", "Real"):
                 return REAL
             if name in ("Integer", "Signed", "Unsigned"):
@@ -1509,6 +1542,15 @@ class Translator:
             fam.ret_ty = rt
             for m in ms:
                 m.ret_ty = rt
+        # a binding may not share a name with a component of any type in its
+        # hierarchy (CompositeCone has a field degree and a method degree)
+        for fam in self.families.values():
+            comps = set()
+            for st in self.structs.values():
+                if fam.root in type_ancestors(st.fname):
+                    comps.update(n.lower() for n in st.fnames.values())
+            while fam.binding.lower() in comps:
+                fam.binding += "_"
         # bindings of each type
         owners = {st.fname: st for st in list(self.structs.values()) + list(self.abstracts.values())}
         for o in owners.values():
