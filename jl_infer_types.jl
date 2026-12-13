@@ -3,6 +3,9 @@
 #
 # Usage: julia --startup-file=no jl_infer_types.jl script.jl [out.json]
 #
+# Methods of installed packages the script loads are reported too if the
+# package names are in the environment variable J2F_MODULES (comma-separated).
+#
 # The script is executed (include'd into a fresh module), so only use this on
 # code you trust. Afterwards every method defined by the script, or by modules
 # it defines, is examined: each specialization that was compiled (because it
@@ -68,6 +71,10 @@ function describe(io::IO, @nospecialize(T))
     elseif T <: Function
         k = "function"
         name = string(nameof(T))
+    elseif T <: AbstractArray && nameof(T) in (:SparseMatrixCSC, :SparseVector)
+        # a sparse matrix is a struct (sparse_csc), not a dense array
+        k = "struct"
+        name = string(nameof(T))
     elseif T <: AbstractArray
         print(io, "{\"k\":\"array\",\"rank\":", ndims(T), ",\"elem\":")
         describe(io, eltype(T))
@@ -84,6 +91,19 @@ function describe(io::IO, @nospecialize(T))
     print(io, ",\"name\":")
     json_str(io, name)
     print(io, "}")
+end
+
+function describe_safe(io::IO, @nospecialize(T))
+    # a type that describe() cannot handle is reported as "other", never as
+    # half-written JSON
+    buf = IOBuffer()
+    try
+        describe(buf, T)
+    catch
+        buf = IOBuffer()
+        print(buf, "{\"k\":\"other\",\"name\":\"?\"}")
+    end
+    write(io, take!(buf))
 end
 
 function user_modules(root::Module)
@@ -121,13 +141,25 @@ end
 function report(io::IO, sandbox::Module)
     print(io, "[")
     first = true
-    for mod in user_modules(sandbox)
+    # modules defined by the script, plus loaded packages named in J2F_MODULES
+    # (e.g. J2F_MODULES=Clarabel when the script does `using Clarabel`)
+    mods = user_modules(sandbox)
+    wanted = filter(!isempty, strip.(split(get(ENV, "J2F_MODULES", ""), ",")))
+    for m in Base.loaded_modules_array()
+        if string(nameof(m)) in wanted
+            append!(mods, user_modules(m))
+        end
+    end
+    seen = Set{Any}()
+    for mod in mods
         for nm in names(mod; all=true)
             isdefined(mod, nm) || continue
             f = getfield(mod, nm)
             (f isa Function || f isa Type) || continue
             for m in methods(f)
-                parentmodule(m) in (mod, sandbox) || m.module === mod || continue
+                m.module === mod || continue
+                m in seen && continue
+                push!(seen, m)
                 argnames = Base.method_argnames(m)
                 for mi in Base.specializations(m)
                     mi isa Core.MethodInstance || continue
@@ -146,7 +178,7 @@ function report(io::IO, sandbox::Module)
                         print(io, "[")
                         json_str(io, string(argnames[k]))
                         print(io, ",")
-                        describe(io, ps[k])
+                        describe_safe(io, ps[k])
                         print(io, "]")
                     end
                     print(io, "],\"locals\":[")
@@ -161,11 +193,11 @@ function report(io::IO, sandbox::Module)
                             print(io, "[")
                             json_str(io, s)
                             print(io, ",")
-                            describe(io, stype)
+                            describe_safe(io, stype)
                             print(io, "]")
                         end
                         print(io, "],\"ret\":")
-                        describe(io, rt)
+                        describe_safe(io, rt)
                     catch
                         print(io, "],\"ret\":null")
                     end

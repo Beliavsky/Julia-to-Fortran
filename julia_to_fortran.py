@@ -45,12 +45,16 @@ def find_julia(opt=None):
     raise SystemExit("cannot find julia: use --julia or set the JULIA environment variable")
 
 
-def infer_types(julia, script):
+def infer_types(julia, script, modules=()):
     """Run script in Julia (jl_infer_types.jl) and return the concrete types
-    of the methods it called: {function name: [entries]}."""
+    of the methods it called: {function name: [entries]}. Methods of the
+    loaded packages named in modules are included (for a driver script that
+    does `using Pkg` on the package being translated)."""
     cmd = [julia, "--startup-file=no", "--history-file=no",
            str(HERE / "jl_infer_types.jl"), str(script)]
-    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
+    env = dict(os.environ)
+    env["J2F_MODULES"] = ",".join(modules)
+    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", env=env)
     if r.returncode != 0:
         raise SystemExit(f"julia failed to run {script} for type inference:\n{r.stderr}")
     out = {}
@@ -377,6 +381,8 @@ def unify(a, b):
         anc = common_ancestor(a.dname, b.dname)
         if anc is not None:
             return Ty("derived", rank, anc, True)
+    if (a.base == "derived") != (b.base == "derived"):
+        return a    # a struct and a number cannot be merged: keep the first
     if a.base in BASE_ORDER and b.base in BASE_ORDER:
         base = a.base if BASE_ORDER[a.base] >= BASE_ORDER[b.base] else b.base
         if base == "logical":
@@ -738,6 +744,7 @@ class Translator:
         self.type_aliases = {}   # julia name -> type expression (const T = Float64)
         self.lambda_procs = {}   # id of an anonymous function node -> Proc made from it
         self.inferred = {}       # function name -> entries from jl_infer_types.jl (--infer)
+        self.infer_script = None  # --infer: script to run for Julia's inferred types
         self.split = False       # --split: submodules, one per Julia file
         self.real_kind = "double"
         self.enums = {}          # enum type name -> [value names]
@@ -1227,11 +1234,13 @@ class Translator:
                 return Ty("derived", 0, "sparse_csc")
             return None
         if k == "abstract":
+            # Any, Number, AbstractArray ... say nothing: leave the type to a
+            # concrete specialization or to the other rules
             if name in self.abstracts:
                 return Ty("derived", 0, self.abstracts[name].fname, poly=True)
-            if name in FLOAT_NAMES:
+            if name in ("AbstractFloat", "Real"):
                 return REAL
-            if name in INT_NAMES:
+            if name in ("Integer", "Signed", "Unsigned"):
                 return INT
             return None
         if k == "function":
@@ -1251,11 +1260,14 @@ class Translator:
         pnames = {q.jname for q in p.params}
 
         def best(tys):
-            # concrete types win over abstract ones (a call with a lambda gives Function)
+            # abstract types say nothing (ty_from_info gives None for them);
+            # among the rest a struct type wins over an array view of it
+            # (a sparse matrix also appears as an AbstractMatrix)
+            tys = [t for t in tys if t is not None]
+            derived = [t for t in tys if t.base == "derived"]
             out = None
-            for t in tys:
-                if t is not None:
-                    out = unify(out, t)
+            for t in (derived or tys):
+                out = unify(out, t)
             return out
         for prm in p.params:
             if prm.declared and prm.ty is not None and prm.ty.base != "type":
@@ -3169,7 +3181,9 @@ class Translator:
             if len(es) == 2 and all(e.ty.rank == 0 for e in es):
                 self.helpers.add("j2f_sparse_get")
                 return E(f"j2f_sparse_get({base.code}, {es[0].code}, {es[1].code})", REAL)
-            ctx.todo("indexing a sparse matrix")
+            ctx.todo("slicing a sparse matrix (write a helper that extracts the rows and columns)")
+            # the result of slicing a sparse matrix is a sparse matrix
+            return E(f"j2f_todo_sparse_slice({base.code})", base.ty)
         if base.ty.known and rank == 0 and base.ty.base != "character":
             ctx.todo(f"indexing a scalar {jstr(a[0])}")
         if not is_simple_designator(base.code):
@@ -4546,6 +4560,10 @@ class Translator:
         key, ast = self.load(self.main_file)
         self.main_file = key
         self.collect(key, ast)
+        if self.infer_script is not None:
+            # a driver that does `using Pkg` reports Pkg's methods too
+            mods = [self.module_name] if self.module_name else []
+            self.inferred = infer_types(self.julia, self.infer_script, mods)
         self.analyze()
         self.const_tys = {}
         return self.render()
@@ -5532,7 +5550,7 @@ def main(argv=None):
     tr.real_kind = args.real_kind
     tr.split = bool(args.split)
     if args.infer is not None:
-        tr.inferred = infer_types(julia, args.infer or args.source)
+        tr.infer_script = args.infer or args.source
     code = tr.translate()
     if args.split:
         d = Path(args.split)
