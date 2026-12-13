@@ -260,6 +260,17 @@ transfer unpack verify
 """.split())
 
 
+# intrinsic procedures (beyond those in FORTRAN_AVOID) that pure code may call
+PURE_INTRINSICS = set("""
+findloc norm2 repeat trim adjustl adjustr len_trim ieee_is_nan ieee_is_finite ieee_value
+abs sqrt exp log log10 sin cos tan asin acos atan sinh cosh tanh erf erfc gamma hypot
+merge pack spread reshape size shape sum product maxval minval maxloc minloc any all count
+dot_product matmul transpose real int nint aint anint floor ceiling mod modulo sign min max
+epsilon huge tiny spacing allocated present cmplx conjg aimag iand ior ieor not shiftl shifta
+lbound ubound kind len achar iachar char ichar index scan verify new_line move_alloc
+""".split())
+
+
 def translit(name):
     out = []
     prev_ascii_alnum = False
@@ -4795,6 +4806,18 @@ class Translator:
         impure |= {f.stub.lower() for f in self.families.values() if f.stub}
         impure |= {box_name(ab.fname).lower() + "_push" for ab in self.abstracts.values()}
         bindings = {f.binding.lower() for f in self.families.values()}
+        # names a pure procedure may use with parentheses: intrinsics, structure
+        # constructors, components, pure helpers and (per procedure) its own
+        # variables; anything else (an untranslated function) makes it impure
+        known = {n.lower() for n in FORTRAN_AVOID | PURE_INTRINSICS}
+        for st in self.structs.values():
+            known.add(st.fname.lower())
+            known.update(f.lower() for f in st.fnames.values())
+        known.update({"sparse_csc", "j2f_unit_range", "colptr", "rowval", "nzval", "first", "last",
+                      "x", "dp"})
+        known.update(box_name(ab.fname).lower() for ab in self.abstracts.values())
+        known.update(h.lower() for h in self.helpers if h.lower() not in impure)
+        known.update(g.lower() for g in generics)
         changed = True
         while changed:
             changed = False
@@ -4804,9 +4827,15 @@ class Translator:
                     changed = True
             for name, (k, p, body) in list(cands.items()):
                 text = "\n".join(body[1:]).lower()
+                text = re.sub(r'"(?:[^"]|"")*"|\'(?:[^\']|\'\')*\'', '""', text)
+                declared = set()
+                for ln in body:
+                    if "::" in ln:
+                        declared.update(re.findall(r"\b([a-z]\w*)\b", ln.lower().split("::", 1)[1]))
                 calls = set(re.findall(r"\b([a-z]\w*)\s*\(", text)) | set(re.findall(r"\bcall\s+([a-z]\w*)", text))
                 bound = set(re.findall(r"%([a-z]\w*)\s*\(", text))
-                if (calls & impure) or (bound & bindings):
+                unknown = calls - known - declared - set(cands) - impure
+                if (calls & impure) or (bound & bindings) or unknown:
                     impure.add(name)
                     del cands[name]
                     changed = True
