@@ -724,6 +724,9 @@ MUTATING_BUILTINS = {"fill!", "copyto!", "copy!", "push!", "append!", "resize!",
                      "deleteat!", "axpy!", "axpby!", "map!", "broadcast!",
                      "zero!", "scale!", "randn!", "rand!", "cumsum!"}
 
+# mutating functions whose changed (and resized) argument is not the first
+MUTATED_ARG = {"filter!": 1}
+
 # mutating functions that call_stmt translates itself
 STATEMENT_BUILTINS = {"fill!", "copyto!", "copy!", "push!", "append!", "mul!", "rmul!", "lmul!",
                       "reverse!", "pop!", "insert!", "deleteat!", "empty!", "resize!",
@@ -2862,8 +2865,44 @@ class Translator:
             ctx.emit(f"{a.code} = [{a.code}(1:min({n.code}, size({a.code}))), "
                      f"spread({z}, 1, max(0, {nc} - size({a.code})))]")
             return
-        if name == "sizehint!":
+        if name in ("sizehint!", "precompile", "reset_timer!", "disable_timer!", "enable_timer!"):
+            return      # performance hints, precompilation and timers: nothing to do
+        if name == "foreach" and len(pos) >= 2:
+            # foreach(f, xs): a loop applying the function body to each element
+            lam = self.as_lambda(ctx, pos[0])
+            if lam is not None and len(lam[0]) == len(pos) - 1:
+                tmp = f"#each{id(s)}"
+                if len(pos) == 2:
+                    loop = {"h": "for", "a": [{"h": "=", "a": [{"s": tmp}, pos[1]]},
+                                              {"h": "block", "a": [substitute(lam[1], {lam[0][0]: {"s": tmp}})]}]}
+                else:
+                    names = [f"{tmp}_{k}" for k in range(len(pos) - 1)]
+                    loop = {"h": "for", "a": [{"h": "=", "a": [{"h": "tuple", "a": [{"s": n} for n in names]},
+                                                               {"h": "call", "a": [{"s": "zip"}] + pos[1:]}]},
+                                              {"h": "block", "a": [substitute(lam[1], {p: {"s": n} for p, n
+                                                                                       in zip(lam[0], names)})]}]}
+                self.stmt_(ctx, loop)
+                return
+        if name == "filter!" and len(pos) == 2:
+            a = self.expr(ctx, pos[1])
+            m = self.hof(ctx, "filter", pos, kw)
+            if m is not None:
+                ctx.emit(f"{a.code} = {m.code}")
+                return
+        if name == "mul!" and len(pos) == 5:
+            # mul!(y, A, x, alpha, beta): y = alpha*A*x + beta*y
+            y = self.expr(ctx, pos[0])
+            r = self.expr(ctx, {"h": "call", "a": [{"s": "*"}, pos[1], pos[2]]})
+            al, be = self.expr(ctx, pos[3]), self.expr(ctx, pos[4])
+            ctx.emit(f"{y.code} = {paren(al, P_MUL)} * {paren(r, P_MUL + 0.5)} + "
+                     f"{paren(be, P_MUL)} * {y.code}")
             return
+        if name == "dropzeros!" and len(pos) == 1:
+            a = self.expr(ctx, pos[0])
+            if a.ty.dname == "sparse_csc":
+                self.helpers.add("j2f_dropzeros")
+                ctx.emit(f"call j2f_dropzeros({a.code})")
+                return
         if name in ("triu!", "tril!") and pos:
             a = self.expr(ctx, pos[0])
             r = self.band(ctx, pos, name == "triu!")
@@ -3571,12 +3610,29 @@ class Translator:
                 name = "new"
             elif base == "Ref":
                 return self.expr(ctx, pos[0]) if pos else E("j2f_todo_ref", UNK)
+            elif base in VEC_NAMES | MAT_NAMES and pos:
+                # SVector{3,T}(x), Vector{Float64}(x): a conversion or copy
+                if len(pos) == 1:
+                    return self.expr(ctx, pos[0])
+                return self.f_SVector(ctx, pos, kw)
             else:
                 ctx.todo(f"parametric constructor {jstr(fn)}")
                 return E("j2f_todo_ctor", UNK)
+        if name is None and call_name(fn) == "typeof" and len(A(fn)) == 2:
+            # typeof(x)(args...): a constructor of x's type
+            t = self.expr(ctx, A(fn)[1]).ty
+            st = next((st for st in self.structs.values() if st.fname == t.dname), None)
+            if st is not None and not t.poly:
+                return self.construct(ctx, st, pos, kw)
         if name is None:
             ctx.todo("call of a computed function " + jstr(fn))
             return E("j2f_todo_call", UNK)
+        if re.fullmatch(r"(M|Mat|V|Vec)\d*T?", name) and len(pos) == 1 and name not in self.procs:
+            # V3T(x) with V3T a vector type parameter (or a local holding one):
+            # a conversion, so the value itself
+            e = self.expr(ctx, pos[0])
+            if e.ty.rank >= 1:
+                return e
         if name in ctx.lambdas and is_sym(fn):
             return self.inline_call(ctx, name, pos)
         if name in ctx.vars and ctx.vars[name].ty.base == "function" and is_sym(fn):
@@ -3760,6 +3816,16 @@ class Translator:
         arguments, else the Fortran structure constructor."""
         ctors = [m for m in self.procs.get(st.jname, []) if m.ctor_of is st]
         npos = len(pos)
+        if ctors and not st.inner_ctors and npos == len(st.fields) and not kw:
+            # the default constructor applies when the arguments have the
+            # fields' types (Julia dispatch): Box(n, fill(s, n)) inside an
+            # outer constructor Box(n::Int, s::Float64) must not call itself
+            es = [self.expr(ctx, a) for a in pos]
+            if all(not st.ftys.get(fj, UNK).known or not e.ty.known or
+                   (st.ftys[fj].rank == e.ty.rank and
+                    (st.ftys[fj].base == "derived") == (e.ty.base == "derived"))
+                   for (fj, _), e in zip(st.fields, es)):
+                return self.structure_constructor(ctx, st, pos, kw)
 
         def fits(m):
             ps = [p for p in m.params if not p.keyword]
@@ -3831,6 +3897,23 @@ class Translator:
         arg_es = [self.expr(ctx, a) for a in pos]
         callee, args, m = self.proc_call(ctx, name, pos, kw, arg_es)
         if m.kind == "subroutine":
+            if m.ret_param is not None and m.ret_param < len(arg_es) and not getattr(ctx, "no_hoist", 0):
+                # f!(x) used as a value: call it first, then use x (an
+                # expression argument goes into a temporary first)
+                k = m.ret_param
+                a = arg_es[k]
+                if not is_simple_designator(a.code):
+                    tv = ctx.tmp(a.ty, "arg")
+                    ctx.emit(f"{tv.fname} = {a.code}")
+                    pos = list(pos)
+                    pos[k] = {"s": tv.jname}
+                    ctx.vars.setdefault(tv.jname, tv)
+                    arg_es = list(arg_es)
+                    arg_es[k] = E(tv.fname, a.ty)
+                    callee, args, m = self.proc_call(ctx, name, pos, kw, arg_es)
+                    a = arg_es[k]
+                ctx.emit(wrap_call(f"call {callee}", args))
+                return a
             if m.ret_param is not None:
                 ctx.todo(f"{name} mutates its argument; call it as a statement")
                 return E(arg_es[m.ret_param].code if m.ret_param < len(arg_es) else "j2f_todo",
@@ -4428,11 +4511,19 @@ class Translator:
             return self.helper_call("j2f_sparse", f"j2f_sparse({ii.code}, {jj.code}, "
                                     f"{as_real(vv).code}, maxval({ii.code}), maxval({jj.code}))",
                                     Ty("derived", 0, "sparse_csc"))
-        ctx.todo("sparse() of a dense matrix")
+        if len(pos) == 1:
+            e = self.expr(ctx, pos[0])
+            if e.ty.dname == "sparse_csc":
+                return e
+            if e.ty.rank == 2:
+                self.uses_sparse = True
+                return self.helper_call("j2f_dense_to_sparse", f"j2f_dense_to_sparse({as_real(e).code})",
+                                        Ty("derived", 0, "sparse_csc"))
         return None
 
     def f_spzeros(self, ctx, pos, kw):
-        dims = [self.expr(ctx, a) for a in pos if not self.is_type_node(a, {})]
+        where = ctx.proc.where if ctx.proc else {}
+        dims = [self.expr(ctx, a) for a in pos if not self.is_type_node(a, where)]
         if len(dims) == 2:
             self.uses_sparse = True
             return self.helper_call("j2f_spzeros", f"j2f_spzeros({dims[0].code}, {dims[1].code})",
@@ -4515,6 +4606,99 @@ class Translator:
     def f_Ref(self, ctx, pos, kw):
         return self.expr(ctx, pos[0]) if pos else None
 
+    def f_typeof(self, ctx, pos, kw):
+        """typeof(x): Fortran has no type values; give the name of the static
+        type as a string (enough for error messages, Clarabel's main use)."""
+        e = self.expr(ctx, pos[0])
+        t = e.ty
+        if t.base == "derived":
+            name = t.dname[:-2] if t.dname.endswith("_t") else t.dname
+            if t.poly:
+                ctx.todo(f"typeof of a polymorphic value gives its declared type {name}; "
+                         f"use select type for the dynamic type")
+        else:
+            name = {"real": "Float64", "integer": "Int64", "logical": "Bool",
+                    "character": "String", "complex": "ComplexF64"}.get(t.base, "Any")
+            if t.rank:
+                name = f"Array{{{name}, {t.rank}}}"
+        return E(fstring(name), STR)
+
+    def f_collect(self, ctx, pos, kw):
+        if len(pos) != 1:
+            return None
+        if call_name(pos[0]) == ":":
+            return self.expr(ctx, pos[0])        # a range: j2f_range(...)
+        e = self.expr(ctx, pos[0])
+        if e.ty.rank >= 1:
+            return e                             # already an array: a copy
+        return None
+
+    def f_sort_b(self, ctx, pos, kw):
+        ctx.todo("sort! in an expression: the argument itself is not sorted here")
+        return self.f_sort(ctx, pos, kw)
+
+    def f_Symmetric(self, ctx, pos, kw):
+        e = self.expr(ctx, pos[0])
+        upper = not (len(pos) > 1 and isinstance(pos[1], dict) and "q" in pos[1]
+                     and jstr(pos[1]["q"]) == "L")
+        if e.ty.rank == 2:
+            return self.helper_call("j2f_symmetric",
+                                    f"j2f_symmetric({as_real(e).code}, {'.true.' if upper else '.false.'})",
+                                    REAL.r(2))
+        if e.ty.dname == "sparse_csc":
+            ctx.todo("Symmetric of a sparse matrix: only one triangle is stored; "
+                     "operations on it must use both")
+        return e
+
+    f_Hermitian = f_Symmetric
+
+    def f_SVector(self, ctx, pos, kw):
+        es = [self.expr(ctx, a) for a in pos]
+        if len(es) == 1 and es[0].ty.rank >= 1:
+            return es[0]                         # SVector(x) of a vector: a copy
+        t = UNK
+        for e in es:
+            t = unify(t, e.ty)
+        return E(wrap_list([convert_to(e, t).code for e in es]), t.r(1))
+
+    f_MVector = f_SVector
+
+    def searchsorted(self, ctx, pos, which):
+        v, x = self.expr(ctx, pos[0]), self.expr(ctx, pos[1])
+        sfx = "i" if v.ty.base == "integer" else "r"
+        h = f"j2f_searchsorted{which}_{sfx}"
+        x = x if sfx == "i" else as_real(x)
+        return self.helper_call(h, f"{h}({v.code}, {x.code})", INT)
+
+    def f_searchsortedfirst(self, ctx, pos, kw):
+        return self.searchsorted(ctx, pos, "first")
+
+    def f_searchsortedlast(self, ctx, pos, kw):
+        return self.searchsorted(ctx, pos, "last")
+
+    def f_checksquare(self, ctx, pos, kw):
+        e = self.expr(ctx, pos[0])
+        if e.ty.dname == "sparse_csc":
+            return E(f"{e.code}%n", INT)
+        return E(f"size({e.code}, 1)", INT)
+
+    def pad(self, ctx, pos, left):
+        s = self.to_str(ctx, self.expr(ctx, pos[0]))
+        n = self.expr(ctx, pos[1])
+        fill = f"repeat(\" \", max(0, {n.code} - len({s.code})))"
+        return E(f"{fill} // {s.code}" if left else f"{s.code} // {fill}", STR, P_CAT)
+
+    def f_rpad(self, ctx, pos, kw):
+        return self.pad(ctx, pos, left=False)
+
+    def f_lpad(self, ctx, pos, kw):
+        return self.pad(ctx, pos, left=True)
+
+    def f_String(self, ctx, pos, kw):
+        return self.to_str(ctx, self.expr(ctx, pos[0])) if pos else None
+
+    f_Symbol = f_String
+
     def f_sizehint_b(self, ctx, pos, kw):
         return self.expr(ctx, pos[0])   # only a performance hint in Julia
 
@@ -4525,7 +4709,6 @@ class Translator:
         return self.expr(ctx, pos[0])
 
     f_deepcopy = f_copy
-    f_collect = None
 
     def f_vec(self, ctx, pos, kw):
         e = self.expr(ctx, pos[0])
@@ -5488,6 +5671,11 @@ def mutation_info(body, tr):
                             b, _ = lhs_base(a)
                             if b:
                                 grown.add(b)
+            elif name in MUTATED_ARG and len(pos) > MUTATED_ARG[name]:
+                b, _ = lhs_base(pos[MUTATED_ARG[name]])
+                if b:
+                    mutated.add(b)
+                    grown.add(b)
             elif name.endswith("!") and name not in OPS and name != ".!" and pos:
                 b, _ = lhs_base(pos[0])
                 if b:

@@ -560,7 +560,152 @@ pure function j2f_kron(a, b) result(c)
 end function j2f_kron
 """)
 
+helper("j2f_symmetric", """
+pure function j2f_symmetric(a, upper) result(s)
+   ! Julia Symmetric(A, :U) (upper = .true.) or Symmetric(A, :L) as a dense
+   ! matrix: the chosen triangle mirrored into the other one
+   real(dp), intent(in) :: a(:,:)
+   logical, intent(in) :: upper
+   real(dp) :: s(size(a,1), size(a,2))
+   integer :: i, j
+   do j = 1, size(a, 2)
+      do i = 1, size(a, 1)
+         if ((upper .and. i <= j) .or. (.not. upper .and. i >= j)) then
+            s(i, j) = a(i, j)
+         else
+            s(i, j) = a(j, i)
+         end if
+      end do
+   end do
+end function j2f_symmetric
+""")
+
+helper("j2f_searchsortedfirst_r", """
+pure function j2f_searchsortedfirst_r(v, x) result(k)
+   ! Julia searchsortedfirst(v, x): index of the first element >= x in the
+   ! sorted vector v (size(v) + 1 if there is none)
+   real(dp), intent(in) :: v(:), x
+   integer :: k, lo, hi, mid
+   lo = 1
+   hi = size(v) + 1
+   do while (lo < hi)
+      mid = (lo + hi) / 2
+      if (v(mid) < x) then
+         lo = mid + 1
+      else
+         hi = mid
+      end if
+   end do
+   k = lo
+end function j2f_searchsortedfirst_r
+""")
+
+helper("j2f_searchsortedfirst_i", """
+pure function j2f_searchsortedfirst_i(v, x) result(k)
+   ! Julia searchsortedfirst(v, x) for an integer vector
+   integer, intent(in) :: v(:), x
+   integer :: k, lo, hi, mid
+   lo = 1
+   hi = size(v) + 1
+   do while (lo < hi)
+      mid = (lo + hi) / 2
+      if (v(mid) < x) then
+         lo = mid + 1
+      else
+         hi = mid
+      end if
+   end do
+   k = lo
+end function j2f_searchsortedfirst_i
+""")
+
+helper("j2f_searchsortedlast_r", """
+pure function j2f_searchsortedlast_r(v, x) result(k)
+   ! Julia searchsortedlast(v, x): index of the last element <= x in the
+   ! sorted vector v (0 if there is none)
+   real(dp), intent(in) :: v(:), x
+   integer :: k, lo, hi, mid
+   lo = 1
+   hi = size(v) + 1
+   do while (lo < hi)
+      mid = (lo + hi) / 2
+      if (v(mid) <= x) then
+         lo = mid + 1
+      else
+         hi = mid
+      end if
+   end do
+   k = lo - 1
+end function j2f_searchsortedlast_r
+""")
+
+helper("j2f_searchsortedlast_i", """
+pure function j2f_searchsortedlast_i(v, x) result(k)
+   ! Julia searchsortedlast(v, x) for an integer vector
+   integer, intent(in) :: v(:), x
+   integer :: k, lo, hi, mid
+   lo = 1
+   hi = size(v) + 1
+   do while (lo < hi)
+      mid = (lo + hi) / 2
+      if (v(mid) <= x) then
+         lo = mid + 1
+      else
+         hi = mid
+      end if
+   end do
+   k = lo - 1
+end function j2f_searchsortedlast_i
+""")
+
 # ---- sparse matrices (type sparse_csc)
+
+helper("j2f_dense_to_sparse", """
+function j2f_dense_to_sparse(d) result(a)
+   ! Julia sparse(A) for a dense matrix: store its nonzero entries
+   real(dp), intent(in) :: d(:,:)
+   type(sparse_csc) :: a
+   integer :: i, j, q
+   a%m = size(d, 1)
+   a%n = size(d, 2)
+   allocate(a%colptr(a%n + 1), a%rowval(count(d /= 0.0_dp)), a%nzval(count(d /= 0.0_dp)))
+   q = 0
+   a%colptr(1) = 1
+   do j = 1, a%n
+      do i = 1, a%m
+         if (d(i, j) /= 0.0_dp) then
+            q = q + 1
+            a%rowval(q) = i
+            a%nzval(q) = d(i, j)
+         end if
+      end do
+      a%colptr(j + 1) = q + 1
+   end do
+end function j2f_dense_to_sparse
+""", deps=["sparse"])
+
+helper("j2f_dropzeros", """
+subroutine j2f_dropzeros(a)
+   ! Julia dropzeros!(A): remove stored zeros from a sparse matrix
+   type(sparse_csc), intent(inout) :: a
+   integer :: j, p, q, start
+   q = 0
+   do j = 1, a%n
+      start = a%colptr(j)
+      a%colptr(j) = q + 1
+      do p = start, a%colptr(j + 1) - 1
+         if (a%nzval(p) /= 0.0_dp) then
+            q = q + 1
+            a%rowval(q) = a%rowval(p)
+            a%nzval(q) = a%nzval(p)
+         end if
+      end do
+   end do
+   a%colptr(a%n + 1) = q + 1
+   a%rowval = a%rowval(1:q)
+   a%nzval = a%nzval(1:q)
+end subroutine j2f_dropzeros
+""", deps=["sparse"])
 
 helper("j2f_spmv", """
 function j2f_spmv(a, x) result(y)
