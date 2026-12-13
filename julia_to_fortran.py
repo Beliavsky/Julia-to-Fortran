@@ -724,6 +724,11 @@ MUTATING_BUILTINS = {"fill!", "copyto!", "copy!", "push!", "append!", "resize!",
                      "deleteat!", "axpy!", "axpby!", "map!", "broadcast!",
                      "zero!", "scale!", "randn!", "rand!", "cumsum!"}
 
+# mutating functions that call_stmt translates itself
+STATEMENT_BUILTINS = {"fill!", "copyto!", "copy!", "push!", "append!", "mul!", "rmul!", "lmul!",
+                      "reverse!", "pop!", "insert!", "deleteat!", "empty!", "resize!",
+                      "sizehint!", "sort!", "triu!", "tril!", "flush"}
+
 GROWING_BUILTINS = {"push!", "append!", "resize!", "empty!", "insert!",
                     "deleteat!", "pop!"}
 
@@ -901,6 +906,39 @@ class Translator:
             self.script.append((file, line, s))
             self.items.append(("script", s, file, line))
 
+    def is_builtin_name(self, name):
+        """True for a Base/LinearAlgebra function the translator handles itself
+        (a package method of it, such as length(cones::CompositeCone), extends it)."""
+        return (hasattr(self, "f_" + BUILTIN_ALIASES.get(name, name).replace("!", "_b"))
+                or name in ELEMENTAL_MATH or name in HOF_NAMES or name in STATEMENT_CALLS
+                or name in STATEMENT_BUILTINS or name in ("getindex", "setindex!", "iterate",
+                                                          "show", "eltype", "isempty"))
+
+    def use_user_method(self, ctx, name, pos):
+        """Whether a call of name goes to the package's own methods. Methods
+        that extend a Base function apply only when the first argument has a
+        type they are defined for; other calls use the built-in translation."""
+        ms = self.procs.get(name)
+        if not ms:
+            return False
+        def extends(m):
+            # Base.f(...) always; an unqualified method of a built-in name only
+            # when it is defined for one of the package's own types
+            return m.extends_qualified or (m.builtin_name and self.first_arg_type(m) is not None)
+        if not all(extends(m) for m in ms):
+            return True
+        if not pos:
+            return False
+        t = self.expr(ctx, pos[0]).ty
+        if t.base != "derived":
+            return False
+        anc = type_ancestors(t.dname)
+        for m in ms:
+            st = self.first_arg_type(m)
+            if st is not None and (st.fname in anc or t.dname in type_ancestors(st.fname)):
+                return True
+        return False
+
     def is_type_expr(self, n):
         """True if n is plainly a type: Float64, Int, LinearAlgebra.BlasInt,
         Vector{Float64}, or an earlier alias or struct."""
@@ -959,7 +997,8 @@ class Translator:
                                + self.source_line(file, line), file, line))
             return
         if is_expr(fn, "."):
-            self.items.append(("todo", f"extends {jstr(fn)}: translated as a plain procedure {name}", file, line))
+            self.items.append(("comment", f"Julia method of {jstr(fn)}: used only for "
+                               f"arguments of the types it is defined for", file, line))
         params = []
         for a in A(sig)[1:]:
             if is_expr(a, "parameters"):
@@ -989,6 +1028,8 @@ class Translator:
                     return
         p = Proc(name, params, body, where, line, file)
         p.ctor_of = ctor_of
+        p.extends_qualified = is_expr(fn, ".") and ctor_of is None
+        p.builtin_name = self.is_builtin_name(name) and ctor_of is None
         self.procs.setdefault(name, []).append(p)
         self.items.append(("proc", p, file, line))
 
@@ -2377,7 +2418,7 @@ class Translator:
                 return
         # call to a user subroutine whose value is a returned argument
         cn = call_name(rhs)
-        if cn is not None and cn in self.procs:
+        if cn is not None and cn in self.procs and self.use_user_method(ctx, cn, split_call_args(rhs)[0]):
             pos, kw = split_call_args(rhs)
             m = self.resolve(cn, [self.expr(ctx, a).ty for a in pos], len(kw))
             if m is not None and m.kind == "subroutine" and m.ret_param is not None:
@@ -2465,7 +2506,7 @@ class Translator:
             ctx.emit(f"{lo.code} = minval({arr.code})")
             ctx.emit(f"{hi.code} = maxval({arr.code})")
             return
-        if cn is not None and cn in self.procs:
+        if cn is not None and cn in self.procs and self.use_user_method(ctx, cn, split_call_args(rhs)[0]):
             pos, kw = split_call_args(rhs)
             arg_es = [self.expr(ctx, a) for a in pos]
             m = self.resolve(cn, [e.ty for e in arg_es], len(kw))
@@ -2772,7 +2813,7 @@ class Translator:
             return
         if name == "flush":
             return
-        if name in self.procs:
+        if name in self.procs and self.use_user_method(ctx, name, pos):
             callee, args, m = self.proc_call(ctx, name, pos, kw)
             if m.kind == "subroutine":
                 if m.n_out:
@@ -3477,7 +3518,7 @@ class Translator:
             if len(pos) != len(st.fields):
                 ctx.todo(f"new() with {len(pos)} of the {len(st.fields)} fields of {st.jname}")
             return self.structure_constructor(ctx, st, pos, [])
-        if name in self.procs:
+        if name in self.procs and self.use_user_method(ctx, name, pos):
             return self.user_call(ctx, name, pos, kw)
         h = getattr(self, "f_" + BUILTIN_ALIASES.get(name, name).replace("!", "_b"), None)
         if h is not None:
