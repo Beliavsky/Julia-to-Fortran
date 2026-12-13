@@ -41,6 +41,11 @@ function describe(io::IO, @nospecialize(T))
     if T isa Core.Const
         T = typeof(T.val)
     end
+    if T === Union{}
+        # the empty type is a subtype of every type: it says nothing
+        print(io, "{\"k\":\"other\",\"name\":\"Union{}\"}")
+        return
+    end
     if T isa Union || !(T isa Type)
         # Union{Nothing, X} -> X when there is one other type
         if T isa Union
@@ -85,6 +90,12 @@ function describe(io::IO, @nospecialize(T))
     elseif isstructtype(T) || isabstracttype(T)
         k = isabstracttype(T) ? "abstract" : "struct"
         name = string(nameof(T))
+        # Julia's own types (Core.Box holds a variable captured and assigned
+        # by a closure) are qualified so they never match a package's types
+        if parentmodule(T) in (Core, Base) && !(name in ("Any", "Real", "Integer",
+                                                         "AbstractFloat", "Signed", "Unsigned"))
+            name = string(parentmodule(T)) * "." * name
+        end
     end
     print(io, "{\"k\":")
     json_str(io, k)
