@@ -1205,6 +1205,23 @@ class Translator:
                     fam_methods.append(m)
                 else:
                     plain.append(m)
+            # bindings need one signature: keep the methods with the most common
+            # number of arguments (a placeholder method for the abstract type
+            # often has an outdated argument list) ...
+            if fam_methods:
+                counts = {}
+                for m in fam_methods:
+                    counts.setdefault(len([q for q in m.params if not q.keyword]), []).append(m)
+                keep = max(counts.values(), key=lambda g: (len(g), any(
+                    m.self_type not in abstract_fnames for m in g)))
+                plain_extra = [m for m in fam_methods if m not in keep]
+                fam_methods = keep
+                plain = plain + plain_extra
+            # ... and one method per type (two methods for one type are overloads)
+            selfs = [m.self_type for m in fam_methods]
+            if len(set(selfs)) != len(selfs):
+                plain = plain + fam_methods
+                fam_methods = []
             roots = {type_ancestors(m.self_type)[-1] for m in fam_methods}
             if len(fam_methods) >= 2 and len(roots) == 1:
                 fam = Family(name, base, roots.pop())
@@ -1257,6 +1274,35 @@ class Translator:
         for methods in self.procs.values():
             for p in methods:
                 self.setup_proc(p)
+        # a method that returns nothing (typically a placeholder for the
+        # abstract type whose body only raises an error) becomes a function
+        # when the other methods of its family return a value
+        groups = [fam.methods for fam in self.families.values()]
+        # (and likewise the specific procedures of one generic interface,
+        # which must be all functions or all subroutines)
+        by_generic = {}
+        for ms in self.procs.values():
+            for m in ms:
+                if m.generic:
+                    by_generic.setdefault(m.generic, []).append(m)
+        groups.extend(by_generic.values())
+        for ms in groups:
+            # methods returning several values next to placeholders returning
+            # nothing: give the placeholders the same output arguments
+            nouts = {m.n_out for m in ms if m.n_out}
+            if len(nouts) == 1:
+                n = nouts.pop()
+                for m in ms:
+                    if m.kind == "subroutine" and not m.n_out and m.ret_param is None:
+                        m.n_out = n
+                        m.out_names = [None] * n
+            kinds = {m.kind for m in ms}
+            if kinds == {"function", "subroutine"}:
+                subs = [m for m in ms if m.kind == "subroutine"]
+                if all(not m.n_out and m.ret_param is None for m in subs):
+                    for m in subs:
+                        m.kind = "function"
+                        m.result_jname = None
 
     def ty_from_info(self, d):
         """Ty for a type description from jl_infer_types.jl, or None."""
