@@ -1783,6 +1783,302 @@ pure function j2f_setdiff_r(a, b) result(u)
 end function j2f_setdiff_r
 """)
 
+helper("j2f_chol_new", """
+function j2f_chol_new(a) result(f)
+   ! Julia cholesky(A)
+   real(dp), intent(in) :: a(:,:)
+   type(j2f_chol) :: f
+   f%L = j2f_cholesky(a)
+end function j2f_chol_new
+""", deps=["j2f_cholesky"])
+
+helper("j2f_chol_solve", """
+function j2f_chol_solve(f, b) result(x)
+   ! Julia F \\ b for a Cholesky factorization: L*L'*x = b
+   type(j2f_chol), intent(in) :: f
+   real(dp), intent(in) :: b(:)
+   real(dp) :: x(size(b)), y(size(b))
+   integer :: i, n
+   n = size(b)
+   do i = 1, n
+      y(i) = (b(i) - dot_product(f%L(i, 1:i-1), y(1:i-1))) / f%L(i, i)
+   end do
+   do i = n, 1, -1
+      x(i) = (y(i) - dot_product(f%L(i+1:n, i), x(i+1:n))) / f%L(i, i)
+   end do
+end function j2f_chol_solve
+""")
+
+helper("j2f_lu_new", """
+function j2f_lu_new(a) result(f)
+   ! Julia lu(A): LU with partial pivoting, A(p,:) = L*U
+   real(dp), intent(in) :: a(:,:)
+   type(j2f_lu) :: f
+   real(dp) :: w(size(a,1), size(a,2)), row(size(a,2))
+   integer :: i, j, k, n, piv, t
+   n = size(a, 1)
+   w = a
+   f%p = [(i, i = 1, n)]
+   f%sgn = 1
+   do k = 1, min(n, size(a, 2))
+      piv = k - 1 + maxloc(abs(w(k:n, k)), 1)
+      if (piv /= k) then
+         row = w(k, :)
+         w(k, :) = w(piv, :)
+         w(piv, :) = row
+         t = f%p(k)
+         f%p(k) = f%p(piv)
+         f%p(piv) = t
+         f%sgn = -f%sgn
+      end if
+      if (w(k, k) /= 0.0_dp) then
+         do i = k + 1, n
+            w(i, k) = w(i, k) / w(k, k)
+            w(i, k+1:) = w(i, k+1:) - w(i, k) * w(k, k+1:)
+         end do
+      end if
+   end do
+   allocate(f%L(n, n), f%U(n, size(a, 2)))
+   f%L = 0.0_dp
+   f%U = 0.0_dp
+   do j = 1, n
+      f%L(j, j) = 1.0_dp
+      f%L(j+1:, j) = w(j+1:, j)
+   end do
+   do i = 1, n
+      f%U(i, i:) = w(i, i:)
+   end do
+end function j2f_lu_new
+""")
+
+helper("j2f_lu_solve", """
+function j2f_lu_solve(f, b) result(x)
+   ! Julia F \\ b for an LU factorization
+   type(j2f_lu), intent(in) :: f
+   real(dp), intent(in) :: b(:)
+   real(dp) :: x(size(b)), y(size(b))
+   integer :: i, n
+   n = size(b)
+   do i = 1, n
+      y(i) = b(f%p(i)) - dot_product(f%L(i, 1:i-1), y(1:i-1))
+   end do
+   do i = n, 1, -1
+      x(i) = (y(i) - dot_product(f%U(i, i+1:n), x(i+1:n))) / f%U(i, i)
+   end do
+end function j2f_lu_solve
+""")
+
+helper("j2f_lu_det", """
+pure function j2f_lu_det(f) result(d)
+   ! Julia det(F) for an LU factorization
+   type(j2f_lu), intent(in) :: f
+   real(dp) :: d
+   integer :: i
+   d = f%sgn
+   do i = 1, size(f%U, 1)
+      d = d * f%U(i, i)
+   end do
+end function j2f_lu_det
+""")
+
+helper("j2f_qr_new", """
+function j2f_qr_new(a) result(f)
+   ! Julia qr(A) (thin Q and R, by modified Gram-Schmidt)
+   real(dp), intent(in) :: a(:,:)
+   type(j2f_qr) :: f
+   integer :: j, k, n
+   n = size(a, 2)
+   f%a = a
+   f%Q = a
+   allocate(f%R(n, n))
+   f%R = 0.0_dp
+   do k = 1, n
+      f%R(k, k) = norm2(f%Q(:, k))
+      f%Q(:, k) = f%Q(:, k) / f%R(k, k)
+      do j = k + 1, n
+         f%R(k, j) = dot_product(f%Q(:, k), f%Q(:, j))
+         f%Q(:, j) = f%Q(:, j) - f%R(k, j) * f%Q(:, k)
+      end do
+   end do
+end function j2f_qr_new
+""")
+
+helper("j2f_qr_solve", """
+function j2f_qr_solve(f, b) result(x)
+   ! Julia F \\ b for a QR factorization: the least-squares solution
+   type(j2f_qr), intent(in) :: f
+   real(dp), intent(in) :: b(:)
+   real(dp) :: x(size(f%R, 2))
+   x = j2f_lstsq(f%a, b)
+end function j2f_qr_solve
+""", deps=["j2f_lstsq"])
+
+helper("j2f_jacobi_eig", """
+subroutine j2f_jacobi_eig(a, w, v)
+   ! eigenvalues w (ascending) and eigenvectors v of symmetric a (Jacobi)
+   real(dp), intent(in) :: a(:,:)
+   real(dp), intent(out) :: w(:), v(:,:)
+   real(dp) :: b(size(a,1), size(a,1)), c, s, t, theta, tmp(size(a,1)), off
+   integer :: i, j, k, n, sweep, m
+   n = size(a, 1)
+   b = a
+   v = 0.0_dp
+   do i = 1, n
+      v(i, i) = 1.0_dp
+   end do
+   do sweep = 1, 100
+      off = 0.0_dp
+      do j = 1, n
+         do i = 1, j - 1
+            off = off + b(i, j)**2
+         end do
+      end do
+      if (off < 1.0e-30_dp * max(1.0_dp, sum([(b(k, k)**2, k = 1, n)]))) exit
+      do j = 2, n
+         do i = 1, j - 1
+            if (abs(b(i, j)) < tiny(1.0_dp)) cycle
+            theta = (b(j, j) - b(i, i)) / (2.0_dp * b(i, j))
+            t = sign(1.0_dp, theta) / (abs(theta) + sqrt(theta**2 + 1.0_dp))
+            c = 1.0_dp / sqrt(t**2 + 1.0_dp)
+            s = t * c
+            tmp = b(:, i)
+            b(:, i) = c * tmp - s * b(:, j)
+            b(:, j) = s * tmp + c * b(:, j)
+            tmp = b(i, :)
+            b(i, :) = c * tmp - s * b(j, :)
+            b(j, :) = s * tmp + c * b(j, :)
+            tmp = v(:, i)
+            v(:, i) = c * tmp - s * v(:, j)
+            v(:, j) = s * tmp + c * v(:, j)
+         end do
+      end do
+   end do
+   w = [(b(k, k), k = 1, n)]
+   do i = 1, n - 1
+      m = i - 1 + minloc(w(i:), 1)
+      if (m /= i) then
+         t = w(i)
+         w(i) = w(m)
+         w(m) = t
+         tmp = v(:, i)
+         v(:, i) = v(:, m)
+         v(:, m) = tmp
+      end if
+   end do
+end subroutine j2f_jacobi_eig
+""")
+
+helper("j2f_eig_new", """
+function j2f_eig_new(a) result(f)
+   ! Julia eigen(A) for a symmetric A
+   real(dp), intent(in) :: a(:,:)
+   type(j2f_eig) :: f
+   allocate(f%values(size(a, 1)), f%vectors(size(a, 1), size(a, 1)))
+   call j2f_jacobi_eig(a, f%values, f%vectors)
+end function j2f_eig_new
+""", deps=["j2f_jacobi_eig"])
+
+helper("j2f_eigvals", """
+function j2f_eigvals(a) result(w)
+   ! Julia eigvals(A) for a symmetric A
+   real(dp), intent(in) :: a(:,:)
+   real(dp) :: w(size(a, 1)), v(size(a, 1), size(a, 1))
+   call j2f_jacobi_eig(a, w, v)
+end function j2f_eigvals
+""", deps=["j2f_jacobi_eig"])
+
+helper("j2f_svd_new", """
+function j2f_svd_new(a) result(f)
+   ! Julia svd(A) (thin, singular values descending), from the symmetric
+   ! eigenproblem of A'A
+   real(dp), intent(in) :: a(:,:)
+   type(j2f_svd) :: f
+   real(dp) :: w(size(a, 2)), v(size(a, 2), size(a, 2))
+   integer :: k, n
+   n = size(a, 2)
+   call j2f_jacobi_eig(matmul(transpose(a), a), w, v)
+   allocate(f%S(n), f%V(n, n), f%U(size(a, 1), n))
+   do k = 1, n
+      f%S(k) = sqrt(max(w(n - k + 1), 0.0_dp))
+      f%V(:, k) = v(:, n - k + 1)
+      if (f%S(k) > 0.0_dp) then
+         f%U(:, k) = matmul(a, f%V(:, k)) / f%S(k)
+      else
+         f%U(:, k) = 0.0_dp
+      end if
+   end do
+end function j2f_svd_new
+""", deps=["j2f_jacobi_eig"])
+
+helper("j2f_svdvals", """
+function j2f_svdvals(a) result(s)
+   ! Julia svdvals(A)
+   real(dp), intent(in) :: a(:,:)
+   real(dp), allocatable :: s(:)
+   type(j2f_svd) :: f
+   f = j2f_svd_new(a)
+   s = f%S
+end function j2f_svdvals
+""", deps=["j2f_svd_new"])
+
+helper("j2f_rank", """
+function j2f_rank(a) result(r)
+   ! Julia rank(A): singular values above the default tolerance
+   real(dp), intent(in) :: a(:,:)
+   integer :: r
+   type(j2f_svd) :: f
+   f = j2f_svd_new(a)
+   if (size(f%S) == 0) then
+      r = 0
+   else
+      r = count(f%S > maxval(shape(a)) * epsilon(1.0_dp) * f%S(1))
+   end if
+end function j2f_rank
+""", deps=["j2f_svd_new"])
+
+helper("j2f_cross", """
+pure function j2f_cross(a, b) result(c)
+   ! Julia cross(a, b) of 3-vectors
+   real(dp), intent(in) :: a(3), b(3)
+   real(dp) :: c(3)
+   c = [a(2)*b(3) - a(3)*b(2), a(3)*b(1) - a(1)*b(3), a(1)*b(2) - a(2)*b(1)]
+end function j2f_cross
+""")
+
+helper("j2f_matpow_r", """
+pure function j2f_matpow_r(a, k) result(p)
+   ! Julia A^k for a square real matrix and an integer k >= 0
+   real(dp), intent(in) :: a(:,:)
+   integer, intent(in) :: k
+   real(dp) :: p(size(a,1), size(a,1))
+   integer :: i
+   p = 0.0_dp
+   do i = 1, size(a, 1)
+      p(i, i) = 1.0_dp
+   end do
+   do i = 1, k
+      p = matmul(p, a)
+   end do
+end function j2f_matpow_r
+""")
+
+helper("j2f_matpow_i", """
+pure function j2f_matpow_i(a, k) result(p)
+   ! Julia A^k for a square integer matrix and an integer k >= 0
+   integer, intent(in) :: a(:,:)
+   integer, intent(in) :: k
+   integer :: p(size(a,1), size(a,1))
+   integer :: i
+   p = 0
+   do i = 1, size(a, 1)
+      p(i, i) = 1
+   end do
+   do i = 1, k
+      p = matmul(p, a)
+   end do
+end function j2f_matpow_i
+""")
+
 helper("j2f_equal_i", """
 pure function j2f_equal_i(a, b) result(r)
    ! Julia a == b for integer vectors (same length and elements)

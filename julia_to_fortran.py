@@ -449,6 +449,37 @@ type :: j2f_string
    character(len=:), allocatable :: s
 end type j2f_string"""
 
+FORTRAN_OPERATORS = {"+": ("+", "add"), "-": ("-", "sub"), "*": ("*", "mul"), "/": ("/", "div"),
+                     "^": ("**", "pow"), "==": ("==", "eq"), "<": ("<", "lt"), "<=": ("<=", "le"),
+                     ">": (">", "gt"), ">=": (">=", "ge")}
+
+# LinearAlgebra factorizations: type -> (definition, {field: (component code, Ty)})
+FACTORIZATIONS = {
+    "j2f_chol": ("""type :: j2f_chol
+   ! a Julia Cholesky factorization: A = L*L'
+   real(dp), allocatable :: L(:,:)
+end type j2f_chol""", {"L": ("%L", Ty("real", 2)), "U": ("transpose", Ty("real", 2))}),
+    "j2f_lu": ("""type :: j2f_lu
+   ! a Julia LU factorization with partial pivoting: A(p,:) = L*U
+   real(dp), allocatable :: L(:,:), U(:,:)
+   integer, allocatable :: p(:)
+   integer :: sgn = 1
+end type j2f_lu""", {"L": ("%L", Ty("real", 2)), "U": ("%U", Ty("real", 2)), "p": ("%p", Ty("integer", 1))}),
+    "j2f_qr": ("""type :: j2f_qr
+   ! a Julia QR factorization (thin): A = Q*R
+   real(dp), allocatable :: a(:,:), Q(:,:), R(:,:)
+end type j2f_qr""", {"Q": ("%Q", Ty("real", 2)), "R": ("%R", Ty("real", 2))}),
+    "j2f_eig": ("""type :: j2f_eig
+   ! a Julia Eigen factorization of a symmetric matrix
+   real(dp), allocatable :: values(:), vectors(:,:)
+end type j2f_eig""", {"values": ("%values", Ty("real", 1)), "vectors": ("%vectors", Ty("real", 2))}),
+    "j2f_svd": ("""type :: j2f_svd
+   ! a Julia SVD: A = U*Diagonal(S)*Vt
+   real(dp), allocatable :: U(:,:), S(:), V(:,:)
+end type j2f_svd""", {"U": ("%U", Ty("real", 2)), "S": ("%S", Ty("real", 1)), "V": ("%V", Ty("real", 2)),
+                      "Vt": ("vt", Ty("real", 2))}),
+}
+
 # a TimerOutputs.TimerOutput (see TIMER_TYPE)
 TIMER = Ty("derived", 0, "j2f_timer")
 
@@ -1180,10 +1211,29 @@ class Translator:
             self.items.append(("todo", "unsupported function form: " + self.source_line(file, line), file, line))
             return
         fn = A(sig)[0]
+        if is_expr(fn, "::") and len(A(fn)) == 2 and type_base_name(A(fn)[1]) in self.structs:
+            # (f::Affine)(x) = ...: a callable struct, call_Affine(f, x)
+            tn = type_base_name(A(fn)[1])
+            self.callable_structs = getattr(self, "callable_structs", set()) | {tn}
+            new_sig = {"h": "call", "a": [{"s": f"call_{tn}"}, fn] + A(sig)[1:]}
+            self.collect_function(file, {"h": hd(s), "a": [rewrap_signature(A(s)[0], new_sig), body]}, line)
+            return
         name = qname(fn) if not is_expr(fn, "curly") else qname(A(fn)[0])
         if name is None or (is_expr(fn, ".") and qname(fn) != name) or is_expr(fn, "::"):
             self.items.append(("todo", "method on a qualified name or callable object: "
                                + self.source_line(file, line), file, line))
+            return
+        if (is_expr(fn, ".") or is_sym(fn)) and name in FORTRAN_OPERATORS and any(
+                type_base_name(A(a)[1] if len(A(a)) == 2 else A(a)[0]) in self.structs
+                for a in A(sig)[1:] if is_expr(a, "::")):
+            # Base.:+(p::Point, q::Point): a function behind interface operator(+)
+            fop, word = FORTRAN_OPERATORS[name]
+            n0 = len(self.procs.get(f"op_{word}", []))
+            self.collect_function(file, {"h": hd(s), "a": [rename_callee(A(s)[0], f"op_{word}"), body]}, line)
+            for p in self.procs.get(f"op_{word}", [])[n0:]:
+                p.operator = fop
+                self.op_overloads = getattr(self, "op_overloads", {})
+                self.op_overloads.setdefault(fop, []).append(p)
             return
         if is_expr(fn, ".") and name in OPS:
             self.items.append(("comment", f"Julia method of the operator {jstr(fn)}: not "
@@ -1249,6 +1299,7 @@ class Translator:
                 self.items.append(("proc", pm, file, line))
             return
         p = Proc(name, params, body, where, line, file)
+        p.ret_note = ret_note
         p.ctor_of = ctor_of
         p.extends_qualified = is_expr(fn, ".") and ctor_of is None
         p.builtin_name = self.is_builtin_name(name) and ctor_of is None
@@ -2511,11 +2562,14 @@ class Translator:
                             for k, nm in enumerate(p.out_names)]
         if p.kind == "function":
             if p.result_jname:
-                ctx.var(p.result_jname, UNK, role="result")
+                rv = ctx.var(p.result_jname, UNK, role="result")
             else:
                 rn = ctx.unique("res")
-                ctx.vars["#res"] = Var("#res", rn, UNK, "result")
+                rv = ctx.vars["#res"] = Var("#res", rn, UNK, "result")
                 ctx.order.append("#res")
+            rt_note = self.type_of_typenode(p.ret_note, p.where) if getattr(p, "ret_note", None) else None
+            if rt_note is not None and rt_note.base not in ("type", "unknown"):
+                rv.ty = rt_note     # f(x)::T converts its value to T
         # optional arguments: body uses a local copy
         prologue_ind = ctx.ind
         ctx.lo_line = p.line
@@ -3498,6 +3552,27 @@ class Translator:
             return closers
         # iterate over the elements of an array
         arr = self.iterable(ctx, it)
+        m = self.iterate_method(arr.ty) if is_sym(var) else None
+        if m is not None:
+            # a type with Base.iterate: call it until it is done
+            if not (is_simple_designator(arr.code) and self.is_var_code(ctx, arr.code)):
+                tv = ctx.tmp(arr.ty, "iter")
+                ctx.emit(f"{tv.fname} = {arr.code}")
+                arr = E(tv.fname, arr.ty)
+            dctx = Ctx(self, None, True)
+            init = self.expr(dctx, m.iter_init)
+            st_ty = m.params[1].ty if m.params[1].ty is not None and m.params[1].ty.known else init.ty
+            sv = ctx.tmp(st_ty, "state")
+            dv = ctx.tmp(LOG, "done")
+            vt = m.out_tys[0] if m.out_tys and m.out_tys[0] is not None else UNK
+            xv = ctx.var(var["s"], vt)
+            ctx.emit(f"{sv.fname} = {init.code}")
+            ctx.emit("do")
+            ctx.ind += 1
+            ctx.emit(f"call {m.fname}({arr.code}, {sv.fname}, {xv.fname}, {dv.fname})")
+            ctx.emit(f"if ({dv.fname}) exit")
+            closers.append("end do")
+            return closers
         if arr.ty.rank >= 1 or not arr.ty.known:
             iv = ctx.tmp(INT, "i")
             if arr.ty.rank > 1 and arr.ty.known:
@@ -3564,6 +3639,13 @@ class Translator:
     def assign(self, ctx, lhs, rhs, broadcast=False):
         if self.tuple_var_assign(ctx, lhs, rhs):
             return
+        if is_expr(lhs, "ref") and len(A(lhs)) >= 2:
+            bt = self.expr(ctx, A(lhs)[0]).ty
+            if self.user_method_for("setindex!", bt) is not None:
+                # x[i] = v with the package's setindex! for x's type
+                args = [A(lhs)[0], rhs] + self.custom_index_args(ctx, A(lhs)[0], bt, A(lhs)[1:])
+                self.call_stmt(ctx, {"h": "call", "a": [{"s": "setindex!"}] + args})
+                return
         if is_expr(lhs, "tuple") and is_sym(rhs) and self.tuple_parts(ctx, rhs["s"]) is not None:
             # a, b, c = t for a tuple held as separate variables
             parts = self.tuple_parts(ctx, rhs["s"])
@@ -3930,7 +4012,9 @@ class Translator:
             return True
         shape = ", ".join(dims)
         if source is not None:
-            if elem.base == "real" and re.fullmatch(r"-?\d+", source):
+            if elem.base == "complex" and re.fullmatch(r"-?\d+", source):
+                source = f"({source}.0_dp, 0.0_dp)"
+            elif elem.base == "real" and re.fullmatch(r"-?\d+", source):
                 source += ".0_dp"
             elif elem.base == "real" and source in self.int_like_codes():
                 source = f"real({source}, dp)"
@@ -4352,15 +4436,22 @@ class Translator:
                     if not hasattr(prm, "fvalues"):
                         prm.fvalues = set()
                     prm.fvalues.add(e.ty.dname)
+                if getattr(m, "elemental", False) and e.ty.rank > 0:
+                    e = E(e.code, e.ty)
+                    cs_ty = e.ty.elem()      # an elemental call over an array: the element type
+                else:
+                    cs_ty = e.ty
                 if prm.callsite is None or not prm.callsite.known:
-                    prm.callsite = e.ty
+                    prm.callsite = cs_ty
                 elif type_base_name(prm.tynode) in WEAK_MATRIX and "sparse_csc" in (
                         prm.callsite.dname, e.ty.dname):
                     prm.callsite = Ty("derived", 0, "sparse_csc")   # AbstractMatrix: sparse wins
                 else:
-                    prm.callsite = unify(prm.callsite, e.ty)
+                    prm.callsite = unify(prm.callsite, cs_ty)
                 if prm.ty is not None and prm.ty.known and prm.declared:
                     e = convert_to(e, prm.ty)
+                elif prm.ty is not None and prm.ty.base == "real" and e.ty.base == "integer":
+                    e = as_real(e)      # an integer for an argument used as real
                 if m.intents.get(prm.jname) == "inout" and not is_simple_designator(e.code) \
                         and e.ty.known and not getattr(ctx, "no_hoist", 0):
                     # an argument the callee changes must be a variable: pass
@@ -4675,6 +4766,8 @@ class Translator:
         if h == "'":
             e = self.expr(ctx, A(n)[0])
             if e.ty.rank == 2:
+                if e.ty.base == "complex":
+                    return E(f"conjg(transpose({e.code}))", e.ty)
                 return E(f"transpose({e.code})", e.ty)
             if e.ty.rank == 0:
                 return e if e.ty.base != "complex" else E(f"conjg({e.code})", e.ty)
@@ -4749,6 +4842,20 @@ class Translator:
         hv = ctx.lookup(s) if ctx.parent is not None else None
         if hv is not None:
             return E(hv.fname, hv.ty)
+        if s in ELEMENTAL_MATH and ctx.lookup(s) is None and s not in self.procs \
+                and s not in ("abs", "real", "imag", "conj"):
+            # a math function passed as a value: a wrapper module function
+            fn = f"j2f_fn_{s}"
+            if fn not in self.helpers:
+                j2f_helpers.HELPERS[fn] = "\n".join([
+                    f"pure function {fn}(x) result(y)", f"   ! Julia {s} as a function value",
+                    "   real(dp), intent(in) :: x", "   real(dp) :: y", f"   y = {ELEMENTAL_MATH[s]}(x)",
+                    f"end function {fn}"])
+                j2f_helpers.DEPS[fn] = []
+            self.helpers.add(fn)
+            return E(fn, Ty("function", 0, fn))
+        if s == "im" and ctx.lookup(s) is None:
+            return E("(0.0_dp, 1.0_dp)", CPLX)      # the imaginary unit
         if s == "ARGS" and ctx.lookup(s) is None:
             self.uses_strings = True
             return self.helper_call("j2f_args", "j2f_args()", STRV)
@@ -4847,6 +4954,13 @@ class Translator:
         if base.ty.dname == "diagonal" and f == "diag":
             return E(base.code, REAL.r(1))          # D.diag: the stored vector
         if base.ty.base == "derived":
+            if base.ty.dname in FACTORIZATIONS and f in FACTORIZATIONS[base.ty.dname][1]:
+                comp, t = FACTORIZATIONS[base.ty.dname][1][f]
+                if comp == "transpose":
+                    return E(f"transpose({base.code}%L)", t)
+                if comp == "vt":
+                    return E(f"transpose({base.code}%V)", t)
+                return E(f"{base.code}{comp}", t)
             if base.ty.dname == "j2f_sym_csc" and f in ("data", "uplo"):
                 return E(f"{base.code}%{'a' if f == 'data' else 'uplo'}",
                          Ty("derived", 0, "sparse_csc") if f == "data" else STR)
@@ -4901,8 +5015,29 @@ class Translator:
         k = self.expr(ctx, key)
         return E(f"{fn}({k.code})", vt)
 
+    def user_method_for(self, name, ty):
+        """The package's own method name (getindex, setindex!, lastindex ...)
+        for a first argument of struct type ty, if any."""
+        if ty is None or ty.base != "derived" or ty.rank:
+            return None
+        for m in self.procs.get(name, []):
+            st = self.first_arg_type(m)
+            if st is not None and st.fname in type_ancestors(ty.dname):
+                return m
+        return None
+
+    def custom_index_args(self, ctx, base_node, base_ty, idx):
+        """Index arguments with end replaced by lastindex(x) (or length(x))."""
+        last = "lastindex" if self.user_method_for("lastindex", base_ty) else "length"
+        return [substitute(i, {"end": {"h": "call", "a": [{"s": last}, base_node]}}) for i in idx]
+
     def index(self, ctx, n):
         a = A(n)
+        if len(a) >= 2 and not is_sym(a[0], "#bcarr"):
+            bt = self.expr(ctx, a[0]).ty
+            if self.user_method_for("getindex", bt) is not None:
+                # x[i] with the package's getindex for x's type
+                return self.user_call(ctx, "getindex", [a[0]] + self.custom_index_args(ctx, a[0], bt, a[1:]), [])
         if len(a) == 2 and is_sym(a[0]) and is_int(a[1]):
             parts = self.tuple_parts(ctx, a[0]["s"])
             if parts is not None and 1 <= int(a[1]["i"]) <= len(parts):
@@ -5227,6 +5362,16 @@ class Translator:
             # (*).(a, b), as @. writes it: an elementwise operator
             return self.operator(ctx, name, targs, dotted=True)
         call = {"h": "call", "a": [f] + targs}
+        cc = self.callable_call(ctx, call)
+        if cc is not None:
+            # f.(xs) for a callable struct f
+            name = call_name(cc)
+            for m in self.procs.get(name, []):
+                if m.kind == "function":
+                    m.elemental = True
+            e = self.call(ctx, cc)
+            rank = max([self.expr(ctx, a).ty.rank for a in targs] + [0])
+            return E(e.code, e.ty.r(max(rank, e.ty.rank)), e.prec)
         if name in self.procs and len(targs) == 1 and not getattr(ctx, "no_hoist", 0):
             x = self.expr(ctx, targs[0])
             if x.ty.base == "derived" and x.ty.rank == 1:
@@ -5252,8 +5397,24 @@ class Translator:
         rank = max([self.expr(ctx, a).ty.rank for a in targs] + [0])
         return E(e.code, e.ty.r(max(rank, e.ty.rank)), e.prec)
 
+    def callable_call(self, ctx, n):
+        """f(x) where f is a value of a callable struct type: call_T(f, x)."""
+        fn = A(n)[0]
+        if not is_sym(fn) or not getattr(self, "callable_structs", None):
+            return None
+        v = ctx.lookup(fn["s"])
+        if v is None or v.ty.base != "derived" or v.ty.rank:
+            return None
+        st = self.struct_of(v.ty)
+        if st is None or st.jname not in self.callable_structs:
+            return None
+        return {"h": "call", "a": [{"s": f"call_{st.jname}"}, fn] + A(n)[1:]}
+
     def call(self, ctx, n):
         fn = A(n)[0]
+        cc = self.callable_call(ctx, n)
+        if cc is not None:
+            return self.call(ctx, cc)
         r = self.type_dict_ctor(ctx, n)
         if r is not None:
             return self.call(ctx, r)
@@ -5296,6 +5457,8 @@ class Translator:
                     return r
                 ctx.todo(f"parametric constructor {jstr(fn)}")
                 return E("j2f_todo_ctor", UNK)
+            elif base in MAT_NAMES and pos and self.is_identity(pos[0]):
+                return self.f_Matrix(ctx, pos, kw)
             elif base in VEC_NAMES | MAT_NAMES and pos:
                 # SVector{3,T}(x), Vector{Float64}(x): a conversion or copy
                 if len(pos) == 1:
@@ -5877,7 +6040,27 @@ class Translator:
         return E(f"reshape(spread({v}, 1, {total}), [{', '.join(dims)}])", elem.r(len(dims)))
 
     # ---- operators
+    def overloaded(self, ctx, op, pos):
+        """a op b with a user method of the operator for these types (an
+        interface operator in Fortran), else None."""
+        a, b = self.expr(ctx, pos[0]), self.expr(ctx, pos[1])
+        if op in FORTRAN_OPERATORS and (a.ty.base == "derived" or b.ty.base == "derived") \
+                and a.ty.rank == 0 and b.ty.rank == 0:
+            fop = FORTRAN_OPERATORS[op][0]
+            for m in getattr(self, "op_overloads", {}).get(fop, []):
+                pt = [q.ty for q in m.params if not q.keyword]
+                if len(pt) == 2 and all(q is not None and q.base == t.base and (q.dname or "") == (t.dname or "")
+                                        for q, t in zip(pt, (a.ty, b.ty))):
+                    rt = m.ret_ty if m.ret_ty is not None and m.ret_ty.known else UNK
+                    prec = {"+": P_ADD, "-": P_ADD, "*": P_MUL, "/": P_MUL, "**": P_POW}.get(fop, P_CMP)
+                    return E(f"{paren(a, prec)} {fop} {paren(b, prec + 0.5)}", rt, prec)
+        return None
+
     def operator(self, ctx, op, pos, dotted=False):
+        if len(pos) == 2 and not dotted and op in FORTRAN_OPERATORS and getattr(self, "op_overloads", None):
+            r = self.overloaded(ctx, op, pos)
+            if r is not None:
+                return r
         if len(pos) == 1:
             e = self.expr(ctx, pos[0])
             if op == "-":
@@ -5921,6 +6104,13 @@ class Translator:
         if a.ty.base == "character" or b.ty.base == "character":
             # Julia's * on strings concatenates
             return E(f"{paren(a, P_CAT)} // {paren(b, P_CAT + 0.5)}", STR, P_CAT)
+        if b.ty.dname == "diagonal" and a.ty.rank == 2:
+            # A * Diagonal(d): scale the columns
+            if not is_simple_designator(b.code):
+                tv = ctx.tmp(REAL.r(1), "diag")
+                ctx.emit(f"{tv.fname} = {b.code}")
+                b = E(tv.fname, b.ty)
+            return E(f"{paren(a, P_MUL)} * spread({b.code}, 1, size({a.code}, 1))", promote(a.ty.mono(), REAL), P_MUL)
         if a.ty.dname == "diagonal" and b.ty.rank >= 1:
             # Diagonal(d) * x = d .* x
             if b.ty.rank == 1:
@@ -6076,6 +6266,17 @@ class Translator:
         r = self.nothing_test(ctx, op, an, bn)
         if r is not None:
             return r
+        if op in ("+", "-") and not dotted and (uniform_scaling(an) is not None or uniform_scaling(bn) is not None):
+            # A + k*I: the identity matrix of A's size
+            mat, sc, mat_first = (an, uniform_scaling(bn), True) if uniform_scaling(bn) is not None \
+                else (bn, uniform_scaling(an), False)
+            m = self.expr(ctx, mat)
+            if m.ty.rank == 2:
+                self.helpers.add("j2f_eye")
+                k = self.expr(ctx, sc) if sc is not True else E("1.0_dp", REAL)
+                eye = f"{paren(as_real(k), P_MUL)} * j2f_eye(size({m.code}, 1))"
+                code = f"{paren(m, P_ADD)} {op} {eye}" if mat_first else f"{eye} {op} {paren(m, P_ADD + 0.5)}"
+                return E(code, promote(m.ty, REAL), P_ADD)
         a, b = self.expr(ctx, an), self.expr(ctx, bn)
         if op in ("+", "-"):
             t = promote(a.ty, b.ty)
@@ -6090,6 +6291,10 @@ class Translator:
                 a, b = as_real(a), as_real(b)
             t = promote(a.ty, b.ty)
             return E(f"{paren(a, P_MUL)} / {paren(b, P_MUL + 0.5)}", t, P_MUL)
+        if op == "\\" and a.ty.dname in FACTORIZATIONS:
+            kind = a.ty.dname[4:]
+            return self.helper_call(f"j2f_{kind}_solve", f"j2f_{kind}_solve({a.code}, {as_real(b).code})",
+                                    REAL.r(b.ty.rank))
         if op == "\\" and a.ty.dname == "diagonal":
             return E(f"{paren(b, P_MUL)} / {paren(a, P_MUL + 0.5)}", promote(REAL, b.ty), P_MUL)
         if op == "\\":
@@ -6105,6 +6310,9 @@ class Translator:
             return E(f"j2f_todo_solve({a.code}, {b.code})", b.ty)
         if op == "^" and a.ty.base == "character":
             return E(f"repeat({a.code}, {b.code})", STR)
+        if op == "^" and a.ty.rank == 2 and not dotted and b.ty.base == "integer" and b.ty.rank == 0:
+            h = "j2f_matpow_i" if a.ty.base == "integer" else "j2f_matpow_r"
+            return self.helper_call(h, f"{h}({a.code}, {b.code})", a.ty)
         if op == "^":
             t = promote(a.ty, b.ty)
             if a.ty.rank == 2 and not dotted:
@@ -6270,7 +6478,7 @@ class Translator:
         e = self.expr(ctx, pos[0])
         if len(pos) == 1:
             if e.ty.rank == 2:
-                return E(f"sqrt(sum({e.code}**2))", REAL)
+                return E(f"sqrt(sum({paren(e, P_POW + 0.5)}**2))", REAL)
             if e.ty.rank == 0:
                 return E(f"abs({e.code})", REAL)
             return E(f"norm2({e.code})", REAL)
@@ -6286,7 +6494,25 @@ class Translator:
 
     def f_abs2(self, ctx, pos, kw):
         e = self.expr(ctx, pos[0])
+        if e.ty.base == "complex":
+            return E(f"abs({e.code})**2", REAL.r(e.ty.rank), P_POW)
         return E(f"{paren(e, P_POW + 0.5)}**2", e.ty, P_POW)
+
+    def f_complex(self, ctx, pos, kw):
+        es = [as_real(self.expr(ctx, a)) for a in pos]
+        if len(es) == 2:
+            return E(f"cmplx({es[0].code}, {es[1].code}, kind=dp)", CPLX.r(max(e.ty.rank for e in es)))
+        if len(es) == 1:
+            return E(f"cmplx({es[0].code}, 0.0_dp, kind=dp)", CPLX.r(es[0].ty.rank))
+        return None
+
+    def f_angle(self, ctx, pos, kw):
+        e = self.expr(ctx, pos[0])
+        return E(f"atan2(aimag({e.code}), real({e.code}, dp))", REAL.r(e.ty.rank))
+
+    def f_cis(self, ctx, pos, kw):
+        e = as_real(self.expr(ctx, pos[0]))
+        return E(f"cmplx(cos({e.code}), sin({e.code}), kind=dp)", CPLX.r(e.ty.rank))
 
     def f_sign(self, ctx, pos, kw):
         e = self.expr(ctx, pos[0])
@@ -6641,6 +6867,8 @@ class Translator:
 
     def f_det(self, ctx, pos, kw):
         e = self.expr(ctx, pos[0])
+        if e.ty.dname == "j2f_lu":
+            return self.helper_call("j2f_lu_det", f"j2f_lu_det({e.code})", REAL)
         return self.helper_call("j2f_det", f"j2f_det({e.code})", REAL)
 
     def f_tr(self, ctx, pos, kw):
@@ -6719,9 +6947,51 @@ class Translator:
         return call_name(n) == "*" and len(A(n)) == 3 and is_sym(A(n)[2], "I") and \
             (is_int(A(n)[1]) or is_float(A(n)[1]))
 
+    def factorize(self, ctx, kind, pos):
+        e = as_real(self.expr(ctx, pos[0]))
+        if e.ty.rank != 2:
+            return None
+        self.fact_types = getattr(self, "fact_types", set()) | {f"j2f_{kind}"}
+        return self.helper_call(f"j2f_{kind}_new", f"j2f_{kind}_new({e.code})", Ty("derived", 0, f"j2f_{kind}"))
+
     def f_cholesky(self, ctx, pos, kw):
-        ctx.todo("cholesky(A) other than cholesky(A).L or .U")
-        return None
+        return self.factorize(ctx, "chol", pos)
+
+    def f_lu(self, ctx, pos, kw):
+        return self.factorize(ctx, "lu", pos)
+
+    def f_qr(self, ctx, pos, kw):
+        return self.factorize(ctx, "qr", pos)
+
+    def f_eigen(self, ctx, pos, kw):
+        return self.factorize(ctx, "eig", pos)
+
+    def f_svd(self, ctx, pos, kw):
+        return self.factorize(ctx, "svd", pos)
+
+    def f_eigvals(self, ctx, pos, kw):
+        r = self.factorize(ctx, "eig", pos)
+        return E(f"{r.code.replace('j2f_eig_new', 'j2f_eigvals')}", REAL.r(1)) if r else None
+
+    def f_svdvals(self, ctx, pos, kw):
+        e = as_real(self.expr(ctx, pos[0]))
+        return self.helper_call("j2f_svdvals", f"j2f_svdvals({e.code})", REAL.r(1))
+
+    def f_rank(self, ctx, pos, kw):
+        e = as_real(self.expr(ctx, pos[0]))
+        return self.helper_call("j2f_rank", f"j2f_rank({e.code})", INT)
+
+    def f_cross(self, ctx, pos, kw):
+        a, b = as_real(self.expr(ctx, pos[0])), as_real(self.expr(ctx, pos[1]))
+        return self.helper_call("j2f_cross", f"j2f_cross({a.code}, {b.code})", REAL.r(1))
+
+    def f_UpperTriangular(self, ctx, pos, kw):
+        e = as_real(self.expr(ctx, pos[0]))
+        return self.helper_call("j2f_triu", f"j2f_triu({e.code}, 0)", REAL.r(2))
+
+    def f_LowerTriangular(self, ctx, pos, kw):
+        e = as_real(self.expr(ctx, pos[0]))
+        return self.helper_call("j2f_tril", f"j2f_tril({e.code}, 0)", REAL.r(2))
 
     def f_sortperm(self, ctx, pos, kw):
         e = self.expr(ctx, pos[0])
@@ -7727,6 +7997,16 @@ end function {dn}_new""",
             return E(f"{fn}({v.fname})", LOG)
         e = self.expr(ctx, pos[0])
         jt = type_base_name(pos[1]) if len(pos) > 1 else None
+        groups = {"integer": {"Int", "Int64", "Integer", "Signed", "Real", "Number"},
+                  "real": {"Float64", "AbstractFloat", "Real", "Number"},
+                  "complex": {"ComplexF64", "Complex", "Number"}, "logical": {"Bool", "Integer", "Real", "Number"},
+                  "character": {"String", "AbstractString", "Char"}}
+        if jt and e.ty.known and e.ty.rank == 0 and e.ty.base in groups and jt in set().union(*groups.values()):
+            return E(".true." if jt in groups[e.ty.base] else ".false.", LOG)
+        if jt and e.ty.known and e.ty.rank >= 1 and jt in ("AbstractArray", "AbstractVector", "Vector", "Array",
+                                                            "AbstractMatrix", "Matrix"):
+            ok = jt in ("AbstractArray", "Array") or (e.ty.rank == 1) == (jt in ("AbstractVector", "Vector"))
+            return E(".true." if ok else ".false.", LOG)
         obj = (self.structs.get(jt) or self.abstracts.get(jt)) if jt else None
         if obj is not None and e.ty.base == "derived" and not e.ty.poly:
             # the type is known here
@@ -7908,6 +8188,10 @@ end function {dn}_new""",
             mod.append("")
             mod.extend(TIMER_TYPE.split("\n"))
             public.append("j2f_timer")
+        for dn in sorted(getattr(self, "fact_types", set())):
+            mod.append("")
+            mod.extend(FACTORIZATIONS[dn][0].split("\n"))
+            public.append(dn)
         gdecls = []
         for g in sorted(getattr(self, "module_vars", ())):
             t = self.main_tys.get(g, UNK) if hasattr(self, "main_tys") else UNK
@@ -7967,6 +8251,13 @@ end function {dn}_new""",
             mod.append("end interface")
         if public:
             mod.extend(wrap_line("public :: " + ", ".join(dict.fromkeys(public))))
+        for fop, ms in getattr(self, "op_overloads", {}).items():
+            names = [m.fname for m in ms if m.fname]
+            if names:
+                mod.append(f"public :: operator({fop})")
+                mod.append(f"interface operator({fop})")
+                mod.extend("   " + x for x in wrap_line("module procedure " + ", ".join(names)))
+                mod.append(f"end interface operator({fop})")
         for g, specs in generics.items():
             mod.append(f"interface {g}")
             mod.extend("   " + x for x in wrap_line("module procedure " + ", ".join(specs)))
@@ -8497,6 +8788,35 @@ def dict_pairs(n):
     return pairs if pairs else None
 
 
+def uniform_scaling(n):
+    """True for I, k for k*I or I*k, else None (LinearAlgebra.I)."""
+    if is_sym(n, "I"):
+        return True
+    if call_name(n) == "*" and len(A(n)) == 3:
+        if is_sym(A(n)[2], "I"):
+            return A(n)[1]
+        if is_sym(A(n)[1], "I"):
+            return A(n)[2]
+    return None
+
+
+def rewrap_signature(sig, new_call):
+    """Signature sig (possibly with where and ::) with its call replaced."""
+    if is_expr(sig, "where", "::") and not is_expr(A(sig)[0], "::") or (
+            is_expr(sig, "where") and is_expr(A(sig)[0], "call")):
+        return {"h": hd(sig), "a": [rewrap_signature(A(sig)[0], new_call)] + A(sig)[1:]}
+    return new_call
+
+
+def rename_callee(sig, name):
+    """Signature sig (possibly with where and ::) calling name instead."""
+    if is_expr(sig, "where", "::"):
+        return {"h": hd(sig), "a": [rename_callee(A(sig)[0], name)] + A(sig)[1:]}
+    if is_expr(sig, "call"):
+        return {"h": "call", "a": [{"s": name}] + A(sig)[1:]}
+    return sig
+
+
 def let_statements(ctx, n):
     """The statements of 'let x = a, y ... body end' with the bound names
     renamed (a let block makes new local variables)."""
@@ -8563,7 +8883,8 @@ def is_function_lhs(n):
         return is_function_lhs(A(n)[0])
     if is_expr(n, "::"):
         return is_function_lhs(A(n)[0])
-    return is_expr(n, "call") and (is_sym(A(n)[0]) or is_expr(A(n)[0], "curly", "."))
+    return is_expr(n, "call") and (is_sym(A(n)[0]) or is_expr(A(n)[0], "curly", ".")
+                                   or (is_expr(A(n)[0], "::") and len(A(A(n)[0])) == 2))
 
 
 def field_access(n):
