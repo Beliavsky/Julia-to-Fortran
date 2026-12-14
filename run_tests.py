@@ -51,9 +51,10 @@ def same(a, b, rtol=1e-9, atol=1e-12):
     return abs(a - b) <= atol + rtol * max(abs(a), abs(b))
 
 
-def run_one(jl, julia, fc, build, infer=False, split=False, options=None):
-    """Run jl in Julia, translate, compile, run and compare. options are
-    translator attributes to set (e.g. {'replace': {...}})."""
+def run_one(jl, julia, fc, build, infer=False, split=False, options=None, rtol=1e-9):
+    """Run jl in Julia, translate, compile, run and compare (to relative
+    tolerance rtol). options are translator attributes to set (e.g.
+    {'replace': {...}})."""
     name = jl.stem + ("_inferred" if infer else "") + ("_split" if split else "")
     r = subprocess.run([julia, "--startup-file=no", "--history-file=no", str(jl)],
                        capture_output=True, text=True, encoding="utf-8")
@@ -96,7 +97,7 @@ def run_one(jl, julia, fc, build, infer=False, split=False, options=None):
     if len(ja) != len(fa):
         return False, (f"different number of values: julia {len(ja)}, fortran {len(fa)}\n"
                        f"--- julia\n{jout}--- fortran\n{f.stdout}")
-    bad = [(k, a, b) for k, (a, b) in enumerate(zip(ja, fa)) if not same(a, b)]
+    bad = [(k, a, b) for k, (a, b) in enumerate(zip(ja, fa)) if not same(a, b, rtol=rtol)]
     if bad:
         k, a, b = bad[0]
         return False, (f"{len(bad)} values differ, first at #{k}: julia {a}, fortran {b}\n"

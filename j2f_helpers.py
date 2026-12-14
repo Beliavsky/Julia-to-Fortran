@@ -827,6 +827,77 @@ function j2f_spmv(a, x) result(y)
 end function j2f_spmv
 """, deps=["sparse"])
 
+helper("j2f_isapprox", """
+elemental function j2f_isapprox(a, b, atol, rtol) result(r)
+   ! Julia isapprox(a, b; atol, rtol)
+   real(dp), intent(in) :: a, b, atol, rtol
+   logical :: r
+   r = abs(a - b) <= max(atol, rtol * max(abs(a), abs(b)))
+end function j2f_isapprox
+""")
+
+helper("j2f_equal_i", """
+pure function j2f_equal_i(a, b) result(r)
+   ! Julia a == b for integer vectors (same length and elements)
+   integer, intent(in) :: a(:), b(:)
+   logical :: r
+   r = size(a) == size(b)
+   if (r) r = all(a == b)
+end function j2f_equal_i
+""")
+
+helper("j2f_equal_r", """
+pure function j2f_equal_r(a, b) result(r)
+   ! Julia a == b for real vectors (same length and elements)
+   real(dp), intent(in) :: a(:), b(:)
+   logical :: r
+   r = size(a) == size(b)
+   if (r) r = all(a == b)
+end function j2f_equal_r
+""")
+
+helper("j2f_isqrt", """
+elemental function j2f_isqrt(n) result(r)
+   ! Julia isqrt(n): the largest integer r with r*r <= n
+   integer, intent(in) :: n
+   integer :: r
+   r = int(sqrt(real(n, dp)))
+   do while (r * r > n)
+      r = r - 1
+   end do
+   do while ((r + 1) * (r + 1) <= n)
+      r = r + 1
+   end do
+end function j2f_isqrt
+""")
+
+helper("j2f_timer_new", """
+function j2f_timer_new() result(t)
+   ! TimerOutput(): a timer started now
+   type(j2f_timer) :: t
+   call system_clock(t%start)
+end function j2f_timer_new
+""")
+
+helper("j2f_timer_reset", """
+subroutine j2f_timer_reset(t)
+   ! reset_timer!(t): restart the timer
+   type(j2f_timer), intent(inout) :: t
+   call system_clock(t%start)
+end subroutine j2f_timer_reset
+""")
+
+helper("j2f_timer_ns", """
+function j2f_timer_ns(t) result(ns)
+   ! TimerOutputs.tottime(t): nanoseconds since the timer was made or reset
+   type(j2f_timer), intent(in) :: t
+   real(dp) :: ns
+   integer(selected_int_kind(18)) :: now, rate
+   call system_clock(now, rate)
+   ns = real(now - t%start, dp) / real(rate, dp) * 1.0e9_dp
+end function j2f_timer_ns
+""")
+
 helper("j2f_symv_csc", """
 function j2f_symv_csc(s, x) result(y)
    ! Julia Symmetric(A, uplo)*x for a sparse A: the entries of the uplo

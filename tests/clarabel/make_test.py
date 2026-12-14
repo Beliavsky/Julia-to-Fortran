@@ -17,6 +17,8 @@ Tests:
                for a nonnegative and a (sparsely expanded) second-order cone
   kktsolve_test  Clarabel's composite cone operations and its direct LDL KKT
                solver (with QDLDL): scale, assemble, factor, solve, refine
+  solver_test  Clarabel's interior point solver (setup! and solve!) on a QP
+               and an LP with zero, nonnegative and second-order cones
   qdldl_test   the QDLDL package (sparse LDL' factorization) that Clarabel
                uses for its KKT systems: factor, solve, update and refactor,
                dynamic regularization. Its Julia side needs AMD and QDLDL
@@ -44,6 +46,26 @@ def skip(*heads):
     """Edits that mark the definitions starting with heads '# j2f: skip'
     (Julia still runs them; the translator leaves them out)."""
     return [(h, "# j2f: skip\n" + h) for h in heads]
+
+
+KKT_DIRECTLDL = [
+    ("clarabel", "kktsolvers/kktsolver_defaults.jl", skip(
+        "function kktsolver_linear_solver_info")),
+    # the LDL solver is chosen from a Symbol setting by dispatch on Val
+    # types: QDLDL is used directly instead
+    ("clarabel", "kktsolvers/direct-ldl/directldl_defaults.jl", skip(
+        "function ldlsolver_constructor", "function ldlsolver_matrix_shape",
+        "function ldlsolver_is_available", "function linear_solver_info")),
+    ("clarabel", "kktsolvers/direct-ldl/directldl_qdldl.jl", [
+        ("import QDLDL\n", "")] + skip(
+        "ldlsolver_constructor(::Val{:qdldl})", "ldlsolver_matrix_shape(::Val{:qdldl})",
+        "ldlsolver_is_available(::Val{:qdldl})", "function linear_solver_info")),
+    ("clarabel", "kktsolvers/kktsolver_directldl.jl", [
+        ("(kktshape, ldlsolverT) = get_ldlsolver_config(settings)",
+         "kktshape = :triu"),
+        ("ldlsolver = ldlsolverT{T}(KKT,Dsigns,settings)",
+         "ldlsolver = QDLDLDirectLDLSolver{T}(KKT,Dsigns,settings)")] + skip(
+        "function get_ldlsolver_config", "function kktsolver_linear_solver_info"))]
 
 
 # each test: header files, (source, file, names of top-level definitions
@@ -108,25 +130,67 @@ CASES = {
                   ("clarabel", "cones/coneops_compositecone.jl"),
                   ("clarabel", "utils/csc_assembly.jl"),
                   ("clarabel", "kktsolvers/direct-ldl/directldl_datamaps.jl"),
-                  ("clarabel", "kktsolvers/direct-ldl/directldl_kkt_assembly.jl"),
-                  ("clarabel", "kktsolvers/kktsolver_defaults.jl", skip(
-                      "function kktsolver_linear_solver_info")),
-                  # the LDL solver is chosen from a Symbol setting by
-                  # dispatch on Val types: QDLDL is used directly instead
-                  ("clarabel", "kktsolvers/direct-ldl/directldl_defaults.jl", skip(
-                      "function ldlsolver_constructor", "function ldlsolver_matrix_shape",
-                      "function ldlsolver_is_available", "function linear_solver_info")),
-                  ("clarabel", "kktsolvers/direct-ldl/directldl_qdldl.jl", [
-                      ("import QDLDL\n", "")] + skip(
-                      "ldlsolver_constructor(::Val{:qdldl})", "ldlsolver_matrix_shape(::Val{:qdldl})",
-                      "ldlsolver_is_available(::Val{:qdldl})", "function linear_solver_info")),
-                  ("clarabel", "kktsolvers/kktsolver_directldl.jl", [
-                      ("(kktshape, ldlsolverT) = get_ldlsolver_config(settings)",
-                       "kktshape = :triu"),
-                      ("ldlsolver = ldlsolverT{T}(KKT,Dsigns,settings)",
-                       "ldlsolver = QDLDLDirectLDLSolver{T}(KKT,Dsigns,settings)")] + skip(
-                      "function get_ldlsolver_config", "function kktsolver_linear_solver_info"))],
+                  ("clarabel", "kktsolvers/direct-ldl/directldl_kkt_assembly.jl")]
+                 + KKT_DIRECTLDL,
         driver="driver_kktsolve.jl",
+        project="tests/env",
+        options={"replace": {"_get_amd_ordering": "j2f_amd"}}),
+    "solver_test": dict(
+        header=["header_solver.jl"],
+        copied=[],
+        included=[("qdldl", "QDLDL.jl"),
+                  ("clarabel", "utils/mathutils.jl"),
+                  ("clarabel", "utils/csc_assembly.jl"),
+                  ("clarabel", "cones/cone_api.jl"),
+                  ("clarabel", "cones/cone_types.jl", skip(
+                      "@inline function CONE3D_M3T_TYPE", "@inline function CONE3D_V3T_TYPE")),
+                  ("clarabel", "cones/cone_dispatch.jl", skip(
+                      "function _make_conetype_concrete(::Type{PowerCone}",
+                      "function _make_conetype_concrete(::Type{ExponentialCone}",
+                      "_make_conetype_concrete(conetype,T::Type)", "function _conedispatch")),
+                  # the count of cones of each type (a Dict of types) is only
+                  # for printing: left out
+                  ("clarabel", "cones/compositecone_type.jl", [
+                      ("    #count of each cone type\n    type_counts::Dict{Type,DefaultInt}\n", ""),
+                      ("        type_counts = Dict{Type,DefaultInt}()\n", ""),
+                      ("            #increment type counts \n            key = ConeDict[typeof(coneT)]\n"
+                       "            haskey(type_counts,key) ? type_counts[key] += 1 : type_counts[key] = 1\n", ""),
+                      ("new(cones,type_counts,numel,", "new(cones,numel,"),
+                      ("function get_type_count(cones::CompositeCone{T}, type::Type) where {T}\n"
+                       "    if haskey(cones.type_counts,type)\n        return cones.type_counts[type]\n"
+                       "    else\n        return 0\n    end\nend\n", "")]),
+                  ("clarabel", "abstract_types.jl"),
+                  ("clarabel", "settings.jl", skip(
+                      "function Settings{T}(d::Dict)", "function settings_populate!",
+                      "function Base.show")),
+                  ("clarabel", "statuscodes.jl"),
+                  ("clarabel", "types.jl"),
+                  ("clarabel", "variables.jl"),
+                  ("clarabel", "residuals.jl"),
+                  ("clarabel", "problemdata.jl"),
+                  ("clarabel", "info.jl"),
+                  ("clarabel", "solution.jl", skip("function Base.show")),
+                  ("clarabel", "kktsolvers/direct-ldl/directldl_kkt_assembly.jl"),
+                  ("clarabel", "kktsolvers/direct-ldl/directldl_datamaps.jl")]
+                 + KKT_DIRECTLDL + [
+                  ("clarabel", "kktsystem.jl"),
+                  ("clarabel", "solver.jl", skip("function Base.show", "print_timers(s::Solver{T})")),
+                  ("clarabel", "cones/coneops_defaults.jl"),
+                  ("clarabel", "cones/coneops_zerocone.jl"),
+                  ("clarabel", "cones/coneops_nncone.jl"),
+                  ("clarabel", "cones/coneops_socone.jl"),
+                  ("clarabel", "cones/coneops_expcone.jl"),
+                  ("clarabel", "cones/coneops_powcone.jl"),
+                  ("clarabel", "cones/coneops_genpowcone.jl"),
+                  ("clarabel", "cones/coneops_compositecone.jl"),
+                  ("clarabel", "cones/coneops_nonsymmetric_common.jl"),
+                  ("clarabel", "cones/coneops_symmetric_common.jl")],
+        after=["stubs_solver.jl"],
+        driver="driver_solver.jl",
+        # the Fortran orders the KKT matrix with j2f_amd instead of the AMD
+        # library, so the factorizations round differently: the iterates agree
+        # to about the solver's tolerance, not to the last digits
+        rtol=1e-7,
         project="tests/env",
         options={"replace": {"_get_amd_ordering": "j2f_amd"}}),
     "qdldl_test": dict(
@@ -178,6 +242,7 @@ def build(srcs, out_dir, name, case):
             path = out_dir / f"{name}_{Path(rel).name}"
             path.write_text(text, encoding="utf-8")
         parts.append(f'include("{path.as_posix()}")')
+    parts.extend((HERE / h).read_text(encoding="utf-8") for h in case.get("after", []))
     parts.append((HERE / case["driver"]).read_text(encoding="utf-8"))
     out_dir.mkdir(parents=True, exist_ok=True)
     jl = out_dir / f"{name}.jl"
@@ -212,7 +277,8 @@ def main():
         try:
             for infer in ([False, True] if args.infer else [False]):
                 ok, msg = run_tests.run_one(jl, julia, args.fc, build_dir, infer,
-                                            options=case.get("options"))
+                                            options=case.get("options"),
+                                            rtol=case.get("rtol", 1e-9))
                 ok_all &= ok
                 print(f"{'PASS' if ok else 'FAIL'} {name}{' (--infer)' if infer else ''}: {msg}")
         finally:

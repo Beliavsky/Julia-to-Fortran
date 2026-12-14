@@ -173,20 +173,27 @@ python julia_to_fortran.py examples/infer/infer_lib.jl --infer examples/infer/in
   runs it, and compares all numbers printed by the two programs; `--infer`
   and `--split` also test those modes.
 * `tests/clarabel/make_test.py path/to/Clarabel.jl/src [--qdldl-src
-  path/to/QDLDL.jl/src] [--infer]`: checks translated Clarabel code
-  numerically. It builds tests from Clarabel's own cone operation files
-  (nonnegative and second-order cones; exponential and power cones), from its
-  assembly of the sparse KKT matrix, from its direct LDL KKT solver (composite
-  cone scaling, KKT update, QDLDL factorization, solve with iterative
-  refinement), and from the QDLDL package that Clarabel factors its KKT
-  systems with, runs them in Julia, translates, compiles and
-  runs the Fortran, and compares every printed number. The package sources
-  are read from your copies; they are not part of this repository; a test
-  may include a copy of a file with listed changes (the KKT solver test uses
-  QDLDL directly instead of choosing the LDL solver from a `Symbol` setting).
-  The QDLDL and KKT tests run Julia in the environment `tests/env` (create it with
-  `julia tests/env/setup.jl`; it uses the AMD, QDLDL and StaticArrays
-  packages already installed with Clarabel).
+  path/to/QDLDL.jl/src] [--infer] [--only NAME]`: checks translated Clarabel
+  code numerically. Its tests are built from Clarabel's own source files: the
+  cone operations (nonnegative and second-order cones; exponential and power
+  cones), the assembly of the sparse KKT matrix, the direct LDL KKT solver,
+  the whole interior point solver (`solver_test`: `Solver(P, q, A, b, cones,
+  settings)` and `solve!` on a QP and an LP with zero, nonnegative and
+  second-order cones), and the QDLDL package that Clarabel factors its KKT
+  systems with. Each test runs in Julia, is translated, compiled and run, and
+  every printed number is compared. The package sources are read from your
+  copies; they are not part of this repository. A test may include a copy of
+  a file with listed changes, and stubs for parts it leaves out: the solver
+  tests use QDLDL directly instead of choosing the LDL solver from a `Symbol`
+  setting, and `solver_test` stubs chordal decomposition, presolve and
+  printing (none of which these problems reach) and leaves out the per-type
+  cone counts used only for printing. `solver_test` compares to a relative
+  1e-7, not 1e-9: the Fortran orders the KKT matrix with `j2f_amd` instead of
+  the AMD library, and Julia's own results move by as much under a different
+  ordering. The tests that use packages run Julia in the environment
+  `tests/env` (create it with `julia tests/env/setup.jl`; it uses the AMD,
+  QDLDL, StaticArrays and TimerOutputs packages already installed with
+  Clarabel).
 * `proc_errors.py file.f90`: compiles a translation with
   `gfortran -fsyntax-only` and lists each procedure with its number of
   compile errors and TODO marks, to show where manual work is needed.
@@ -202,15 +209,16 @@ python julia_to_fortran.py examples/infer/infer_lib.jl --infer examples/infer/in
   `QDLDL_solve`, the permutations) and the workspace constructor compile; the
   high-level API (AMD ordering, `Diagonal`, `triu` of dense matrices) needs
   manual work.
-* Clarabel.jl's cone operations for the nonnegative, second-order,
-  exponential and power cones (`update_scaling!`, `step_length`,
-  `compute_barrier`, `mul_Hs!`, ...), their composite cone operations, the
-  assembly of the sparse KKT matrix and its index maps (including the sparse
-  expansion of second-order cones), the direct LDL KKT solver (update,
-  regularize, factor, solve, iterative refinement), and the QDLDL package's sparse LDL' factorization (factor, solve, update
-  and refactor, dynamic regularization) translate and give the same results
-  as Julia (`tests/clarabel`). QDLDL's
-  AMD ordering is replaced by `j2f_amd`, a plain minimum-degree ordering.
+* Clarabel.jl's interior point solver runs in Fortran translated from
+  Clarabel's own source: setup (cone collapsing and construction, problem
+  data, Ruiz equilibration, KKT assembly), the default start, and the main
+  loop (residuals, scaling, KKT update and solves, step length, centering,
+  termination checks, solution post-processing) solve a QP and an LP with
+  the same iterations and results as Julia (`tests/clarabel/solver_test`).
+  The cone operations for the nonnegative, second-order, exponential and
+  power cones, the KKT assembly and LDL solver, and the QDLDL package's sparse
+  LDL' factorization have their own tests. QDLDL's AMD ordering is replaced
+  by `j2f_amd`, a plain minimum-degree ordering.
 * Clarabel.jl as a whole, without the MathOptInterface, JSON, Python and
   printing files and with `--infer` (driver: `examples/infer/clarabel_driver.jl`):
   about 710 procedures, of which about 500 compile with no errors and about
