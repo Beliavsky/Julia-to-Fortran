@@ -18,6 +18,7 @@ module; top-level statements go into a main program that uses the module.
 """
 
 import argparse
+import copy
 import fnmatch
 import json
 import os
@@ -638,6 +639,9 @@ class Ctx:
         self.hi_line = 10 ** 9
         self.tmp_n = 0
         self.lambdas = {}       # local function name -> (parameter names, body)
+        self.parent = None      # host procedure's context, for an internal procedure
+        self.local_funcs = {}   # local function name -> (parameter nodes, body block, line)
+        self.internals_used = {}  # local function name -> Proc (internal procedure)
 
     # ---- variables
     def unique(self, base):
@@ -655,9 +659,23 @@ class Ctx:
             base += "_"
         return self.unique(base)
 
+    def lookup(self, jname):
+        """A variable of this procedure or (for an internal procedure) of its
+        host, which it accesses by host association like a Julia closure."""
+        v = self.vars.get(jname)
+        if v is None and self.parent is not None:
+            v = self.parent.lookup(jname)
+        return v
+
     def var(self, jname, ty=None, role="local"):
         inferred = getattr(self.proc, "inferred_locals", {}).get(jname) if self.proc else None
         v = self.vars.get(jname)
+        if v is None and self.parent is not None and role == "local":
+            hv = self.parent.lookup(jname)
+            if hv is not None:
+                if ty is not None:
+                    hv.ty = unify(hv.ty, ty)
+                return hv
         if v is None:
             if ty is None and self.proc is not None:
                 ty = self.proc.local_tys.get(jname)
@@ -766,6 +784,10 @@ class Translator:
         self.sole_impl = {}      # abstract type name -> its only concrete struct name
         self.lambda_procs = {}   # id of an anonymous function node -> Proc made from it
         self.inferred = {}       # function name -> entries from jl_infer_types.jl (--infer)
+        self.internal_registry = {}  # (id of host Proc, name) -> Proc of a local function
+        self.lambda_names = {}   # id of a closure node -> its internal procedure's name
+        self.internal_by_dname = {}  # "host.name" -> that Proc
+        self.ifaces = {}         # abstract interface name -> internal Proc it describes
         self.infer_script = None  # --infer: script to run for Julia's inferred types
         self.split = False       # --split: submodules, one per Julia file
         self.real_kind = "double"
@@ -828,8 +850,17 @@ class Translator:
                 continue
             self.collect_item(file, s, line)
 
+    def skip_marked(self, file, line):
+        """True if the line before line has a '# j2f: skip' comment."""
+        return any(ln == line - 1 and "j2f: skip" in txt
+                   for ln, txt in self.comments.by_file.get(file, []))
+
     def collect_item(self, file, s, line):
         h = hd(s)
+        if line and self.skip_marked(file, line) and h not in ("toplevel", "block", "module"):
+            self.items.append(("comment", "Julia only (j2f: skip): " + self.source_line(file, line),
+                               file, line))
+            return
         if self.includes_only and h not in ("toplevel", "block", "module") \
                 and not (h == "call" and call_name(s) == "include"):
             return
@@ -917,6 +948,34 @@ class Translator:
         else:
             self.script.append((file, line, s))
             self.items.append(("script", s, file, line))
+
+    def returns_nothing(self, v):
+        """True if v is a call of package procedures that all return nothing."""
+        name = call_name(v)
+        ms = self.procs.get(name) if name else None
+        return bool(ms) and all(m.kind == "subroutine" and not m.n_out and m.ret_param is None
+                                for m in ms)
+
+    def monomorphize(self, name, params, body):
+        """For an argument declared Union{A{T}, B{T}, ...} of structs whose
+        fields the body uses: (argument index, the member structs that have
+        those fields). Each gets its own method (a Fortran value of the common
+        ancestor type would not have the fields)."""
+        for k, prm in enumerate(params):
+            tn = prm.tynode
+            if not (is_expr(tn, "curly") and qname(A(tn)[0]) == "Union"):
+                continue
+            members = [type_base_name(t) for t in A(tn)[1:] if not is_sym(t, "Nothing")]
+            if len(members) < 2 or not all(m in self.structs for m in members):
+                continue
+            used = {A(x)[1]["q"]["s"] for x in walk(body)
+                    if field_access(x) and is_sym(A(x)[0], prm.jname)}
+            if not used:
+                continue
+            have = [m for m in members if used <= {f for f, _ in self.structs[m].fields}]
+            if have:
+                return k, have
+        return None
 
     def is_builtin_name(self, name):
         """True for a Base/LinearAlgebra function the translator handles itself
@@ -1038,6 +1097,19 @@ class Translator:
                     self.items.append(("comment", "Julia outer constructor (only sets the type "
                                        "parameter): " + self.source_line(file, line), file, line))
                     return
+        mono = self.monomorphize(name, params, body)
+        if mono is not None:
+            k, members = mono
+            for jn in members:
+                ps = [copy.copy(q) for q in params]
+                ps[k].tynode = {"s": jn}
+                pm = Proc(name, ps, body, where, line, file)
+                pm.ctor_of = None
+                pm.extends_qualified = False
+                pm.builtin_name = False
+                self.procs.setdefault(name, []).append(pm)
+                self.items.append(("proc", pm, file, line))
+            return
         p = Proc(name, params, body, where, line, file)
         p.ctor_of = ctor_of
         p.extends_qualified = is_expr(fn, ".") and ctor_of is None
@@ -1198,10 +1270,17 @@ class Translator:
                 return Ty("derived", 0, "sparse_csc")
             if base == "Complex":
                 return CPLX
+            if base == "NTuple" and len(targs) == 2:
+                el = self.type_of_typenode(targs[1], where)
+                return el.r(1) if el is not None and el.rank == 0 else None
             if base == "Union":
                 inner = [t for t in targs if not is_sym(t, "Nothing") and not is_sym(t, "Missing")]
                 if len(inner) == 1:
                     return self.type_of_typenode(inner[0], where)
+                same = {self.type_of_typenode(t, where) for t in inner}
+                if len(same) == 1 and None not in same:
+                    # Union{AbstractVector{T}, NTuple{3,T}}: both are vectors
+                    return same.pop()
                 tys = [self.type_of_typenode(t, where) for t in inner]
                 if tys and all(t is not None and t.base == "derived" and t.rank == 0 for t in tys):
                     # Union{NonnegativeCone{T}, SecondOrderCone{T}}: the common ancestor
@@ -1334,6 +1413,22 @@ class Translator:
         for methods in self.procs.values():
             for p in methods:
                 self.setup_proc(p)
+        # a function whose only returned values are calls of procedures that
+        # return nothing (update_Hs ends with use_dual_scaling(K, mu)) returns
+        # nothing too
+        changed = True
+        while changed:
+            changed = False
+            for methods in self.procs.values():
+                for p in methods:
+                    if p.kind != "function":
+                        continue
+                    vals = [A(r)[0] for r in walk(p.body) if is_expr(r, "return") and A(r)
+                            and A(r)[0] is not None and not is_sym(A(r)[0], "nothing")]
+                    if vals and all(self.returns_nothing(v) for v in vals):
+                        p.kind = "subroutine"
+                        p.result_jname = None
+                        changed = True
         # a method that returns nothing (typically a placeholder for the
         # abstract type whose body only raises an error) becomes a function
         # when the other methods of its family return a value
@@ -1446,6 +1541,8 @@ class Translator:
 
     def setup_proc(self, p):
         for prm in p.params:
+            if type_base_name(prm.tynode) == "Function":
+                prm.tynode = None
             t = self.type_of_typenode(prm.tynode, p.where)
             if t is not None and t.base != "type":
                 prm.ty, prm.declared = t, True
@@ -1665,8 +1762,9 @@ class Translator:
                     ctx.lower.add(v.fname.lower())
         return ctx
 
-    def gen_proc(self, p, final):
+    def gen_proc(self, p, final, parent=None):
         ctx = self.new_ctx(p, final)
+        ctx.parent = parent
         # usage hints for untyped parameters
         for prm in p.params:
             v = ctx.vars[prm.jname]
@@ -1703,6 +1801,24 @@ class Translator:
         self.block(ctx, p.body, top=True)
         ctx.flush_todos()
         body_lines = ctx.lines
+        # internal procedures (local functions) after contains
+        done = set()
+        internal_texts = []
+        while len(done) < len(ctx.internals_used):
+            for name, ip in list(ctx.internals_used.items()):
+                if name in done:
+                    continue
+                done.add(name)
+                if parent is not None:
+                    ctx.todo(f"local function {name} inside a local function: Fortran "
+                             f"internal procedures cannot be nested")
+                    continue
+                text = self.gen_proc(ip, final, parent=ctx)
+                if final and text:
+                    internal_texts.append("")
+                    internal_texts.extend("   " + ln for ln in text)
+        if internal_texts:
+            body_lines = body_lines + ["contains"] + internal_texts
         # remember types
         for jn, v in ctx.vars.items():
             if not jn.startswith("#") and v.ty.known:
@@ -1763,7 +1879,17 @@ class Translator:
             ty = v.ty
             if ty.base == "function":
                 # a procedure argument, with the interface of a procedure passed to it
-                if ty.dname:
+                internal = [self.internal_by_dname[d] for d in sorted(getattr(prm, "fvalues", set()))
+                            if d in self.internal_by_dname]
+                if ty.dname in self.internal_by_dname:
+                    internal.insert(0, self.internal_by_dname[ty.dname])
+                if internal:
+                    # an internal procedure has no name outside its host:
+                    # describe it with an abstract interface
+                    iface = f"j2f_iface_{p.fname}_{dname}"
+                    self.ifaces[iface] = internal[0]
+                    dl = f"   procedure({iface}) :: {dname}"
+                elif ty.dname:
                     dl = f"   procedure({ty.dname}) :: {dname}"
                 else:
                     dl = f"   ! TODO(j2f): interface of procedure argument {prm.jname}\n   external :: {dname}"
@@ -1904,6 +2030,7 @@ class Translator:
         self.stmt_list(ctx, stmts, last if top else None)
 
     def stmt_list(self, ctx, stmts, last):
+        stmts = expand_tuple_assignments(stmts)
         for k, s in enumerate(stmts):
             if is_line(s):
                 ctx.line = s["ln"]
@@ -2070,9 +2197,7 @@ class Translator:
             lf = local_function_parts(A(s)[0], A(s)[1])
             if lf is not None:
                 ctx.lambdas[lf[0]] = (lf[1], lf[2])
-            else:
-                ctx.todo("local function with several statements (make it an internal "
-                         "procedure): " + ctx.source_line())
+            self.define_local_function(ctx, A(s)[0], A(s)[1])
         elif h == "do":
             self.stmt_(ctx, do_to_call(s), is_last)
         elif h in ("function", "->"):
@@ -2299,6 +2424,12 @@ class Translator:
             if not is_last:
                 ctx.emit("return")
             return
+        if is_expr(val, "call") and self.returns_nothing(val):
+            # return f(x) where f returns nothing: call it, then return
+            self.call_stmt(ctx, val)
+            if not is_last:
+                ctx.emit("return")
+            return
         ctx.todo("return value in a subroutine: " + jstr(val))
         ctx.emit("return")
 
@@ -2480,16 +2611,19 @@ class Translator:
             lf = local_function_parts(lhs, rhs)
             if lf is not None:
                 ctx.lambdas[lf[0]] = (lf[1], lf[2])   # inlined where it is called
-                return
-            ctx.todo("local function with several statements (make it an internal "
-                     "procedure): " + ctx.source_line())
+            self.define_local_function(ctx, lhs, rhs)
             return
+        if is_sym(lhs) and re.fullmatch(r"(M|Mat|V|Vec)\d*T", lhs["s"]) and is_expr(rhs, "call") \
+                and ctx.lookup(lhs["s"]) is None:
+            return      # a type computed for a type parameter (M3T = ...): no value
         if is_sym(lhs) and is_expr(rhs, "->"):
             lp = lambda_parts(rhs)
             if lp is not None:
                 ctx.lambdas[lhs["s"]] = lp
-                return
-            ctx.todo("anonymous function with several statements: " + ctx.source_line())
+            ps = A(rhs)[0]
+            pnodes = A(ps) if is_expr(ps, "tuple") else [ps]
+            call = {"h": "call", "a": [lhs] + pnodes}
+            self.define_local_function(ctx, call, A(rhs)[1])
             return
         if is_expr(rhs, "=") and is_sym(lhs):
             # chained assignment a = b = e
@@ -2659,7 +2793,7 @@ class Translator:
         if is_expr(rhs, "tuple") and len(A(rhs)) == len(targets):
             es = [self.expr(ctx, x) for x in A(rhs)]
             lhs_names = {t["s"] for t in targets if is_sym(t)}
-            used = any(is_sym(x) and x["s"] in lhs_names for r in A(rhs) for x in walk(r))
+            used = any(x in lhs_names for r in A(rhs) for x in value_symbols(r))
             if used:
                 tmps = []
                 for e in es:
@@ -2907,6 +3041,10 @@ class Translator:
             ctx.emit(f"{a.code} = [{a.code}(1:min({n.code}, size({a.code}))), "
                      f"spread({z}, 1, max(0, {nc} - size({a.code})))]")
             return
+        if name == "normalize!" and len(pos) == 1:
+            v = self.expr(ctx, pos[0])
+            ctx.emit(f"{v.code} = {v.code} / norm2({v.code})")
+            return
         if name in ("sizehint!", "precompile", "reset_timer!", "disable_timer!", "enable_timer!"):
             return      # performance hints, precompilation and timers: nothing to do
         if name == "foreach" and len(pos) >= 2:
@@ -3000,6 +3138,9 @@ class Translator:
         if name in self.structs:
             return
         e = self.expr(ctx, s)
+        if name in OPS or (name and name.startswith(".") and name[1:] in OPS):
+            ctx.emit(f"! (no effect in Julia either) {e.code}")
+            return
         ctx.todo(f"call {name} used as a statement")
         ctx.emit(f"! {e.code}")
 
@@ -3311,11 +3452,21 @@ class Translator:
                     parts.append(self.to_str(ctx, self.expr(ctx, x)).code)
             return E(" // ".join(parts), STR, P_CAT)
         if h == "tuple":
-            ctx.todo("tuple value " + jstr(n))
             es = [self.expr(ctx, x) for x in A(n)]
+            if es and all(e.ty.rank == 0 and e.ty.base in ("real", "integer") for e in es):
+                # (a, b, c) passed where an NTuple or vector is expected
+                t = UNK
+                for e in es:
+                    t = unify(t, e.ty)
+                return E(wrap_list([convert_to(e, t).code for e in es]), t.r(1))
+            ctx.todo("tuple value " + jstr(n))
             return E("[" + ", ".join(e.code for e in es) + "]", es[0].ty.r(1) if es else UNK)
         if h == "curly":
             return E(jstr(n), Ty("type"))
+        if h in ("=", "+=", "-=", "*=", "/=") and not getattr(ctx, "no_hoist", 0):
+            # (a *= b) < c: make the assignment first, then use a
+            self.stmt_(ctx, n)
+            return self.expr(ctx, A(n)[0])
         if h == "=":
             ctx.todo("assignment used as a value")
             return self.expr(ctx, A(n)[1])
@@ -3340,6 +3491,13 @@ class Translator:
         if s in ctx.vars:
             v = ctx.vars[s]
             return E(v.fname, v.ty)
+        if self.find_local_function(ctx, s) is not None:
+            # a local function used as a value: pass the internal procedure
+            ip = self.internal_proc(ctx, s)
+            return E(ip.fname, Ty("function", 0, ip.dname))
+        hv = ctx.parent.lookup(s) if ctx.parent is not None else None
+        if hv is not None:
+            return E(hv.fname, hv.ty)
         if ctx.end_stack and s == "end":
             arr, dim, rank = ctx.end_stack[-1]
             return E(f"size({arr})" if rank <= 1 else f"size({arr}, {dim})", INT)
@@ -3687,6 +3845,13 @@ class Translator:
                 return e
         if name in ctx.lambdas and is_sym(fn):
             return self.inline_call(ctx, name, pos)
+        if is_sym(fn) and self.find_local_function(ctx, name) is not None:
+            # a local function with several statements: an internal procedure
+            ip = self.internal_proc(ctx, name)
+            args = self.call_args(ctx, ip, pos, kw)
+            if ip.kind == "subroutine":
+                ctx.todo(f"local function {name} returns no value")
+            return E(f"{ip.fname}({', '.join(args)})", ip.ret_ty)
         if name in ctx.vars and ctx.vars[name].ty.base == "function" and is_sym(fn):
             # call through a procedure argument
             v = ctx.vars[name]
@@ -3759,7 +3924,57 @@ class Translator:
             return E(wrap_list([e.code for e in es]), t)
         return convert_to(self.expr(ctx, n), t)
 
+    def find_local_function(self, ctx, name):
+        """The definition of a local function visible in ctx (its own or its
+        host's), or None."""
+        c = ctx
+        while c is not None:
+            if name in c.local_funcs:
+                return c.local_funcs[name]
+            c = c.parent
+        return None
+
+    def define_local_function(self, ctx, sig, body):
+        """Record a local function (g(x) = ..., function g(x) ... end, or
+        g = x -> ...): it becomes an internal procedure of the enclosing
+        procedure when it is called or used as a value."""
+        if not is_expr(sig, "call") or not is_sym(A(sig)[0]):
+            ctx.todo("unsupported local function: " + ctx.source_line())
+            return
+        name = A(sig)[0]["s"]
+        if not is_expr(body, "block"):
+            body = {"h": "block", "a": [{"ln": ctx.line}, body]}
+        ctx.local_funcs[name] = (A(sig)[1:], body, ctx.line)
+
+    def internal_proc(self, ctx, name):
+        """The internal procedure for local function name (created once and
+        kept across the analysis rounds, so its types accumulate)."""
+        c = ctx
+        while c is not None and name not in c.local_funcs:
+            c = c.parent
+        host = c.proc
+        key = (id(host), name)
+        ip = self.internal_registry.get(key)
+        if ip is None:
+            pnodes, body, line = c.local_funcs[name]
+            params = []
+            for pn in pnodes:
+                prm = make_param(pn)
+                params.append(prm if prm is not None else Param("unused", None))
+            ip = Proc(name, params, body, host.where if host else {}, line, ctx.file)
+            ip.internal = True
+            fn = translit(name)
+            ip.fname = fn + "_" if fn.lower() in FORTRAN_AVOID else fn
+            ip.dname = f"{host.fname if host else 'main'}.{ip.fname}"
+            self.setup_proc(ip)
+            self.internal_registry[key] = ip
+            self.internal_by_dname[ip.dname] = ip
+        c.internals_used[name] = ip
+        return ip
+
     def proc_by_fname(self, fname):
+        if fname in self.internal_by_dname:
+            return self.internal_by_dname[fname]
         for ms in self.procs.values():
             for m in ms:
                 if m.fname == fname:
@@ -3836,9 +4051,24 @@ class Translator:
         """An anonymous function used as a value (passed to a procedure): a
         module function made from it, if it captures no local variables."""
         lp = lambda_parts(n)
-        if lp is None:
-            ctx.todo("anonymous function with several statements")
-            return E("j2f_todo_lambda", UNK)
+        ps0, body0 = A(n)
+        pnodes = A(ps0) if is_expr(ps0, "tuple") else [ps0]
+        bound = {jstr(x) for x in pnodes}
+        captured = [s for s in free_symbols(body0, bound) if ctx.lookup(s) is not None]
+        if lp is None or captured:
+            # it reads variables of the enclosing procedure (a closure), or
+            # has several statements: an internal procedure
+            name = self.lambda_names.get(id(n))
+            if name is None:
+                # named after its line, so the output is the same on every run
+                name = f"lambda_{ctx.line}"
+                while name in self.lambda_names.values():
+                    name += "_"
+                self.lambda_names[id(n)] = name
+            if name not in ctx.local_funcs:
+                self.define_local_function(ctx, {"h": "call", "a": [{"s": name}] + pnodes}, body0)
+            ip = self.internal_proc(ctx, name)
+            return E(ip.fname, Ty("function", 0, ip.dname))
         ps, body = lp
         key = id(n)
         p = self.lambda_procs.get(key)
@@ -4737,6 +4967,9 @@ class Translator:
 
     f_MVector = f_SVector
 
+    def f_SArray(self, ctx, pos, kw):
+        return self.expr(ctx, pos[0]) if len(pos) == 1 else None   # a static copy of an array
+
     def searchsorted(self, ctx, pos, which):
         v, x = self.expr(ctx, pos[0]), self.expr(ctx, pos[1])
         sfx = "i" if v.ty.base == "integer" else "r"
@@ -5103,6 +5336,17 @@ class Translator:
                     public.append(m.fname)
         public.extend(generics)
         mod.extend(decl_lines)
+        for iface, ip in self.ifaces.items():
+            if ip.sig is None:
+                continue
+            dummies, sig, result_line = ip.sig
+            mod.append("")
+            mod.append("abstract interface")
+            mod.append(f"   {ip.kind} {iface}({', '.join(dummies)}){result_line}")
+            mod.append("      import")
+            mod.extend("   " + ln for ln in sig)
+            mod.append(f"   end {ip.kind} {iface}")
+            mod.append("end interface")
         if public:
             mod.extend(wrap_line("public :: " + ", ".join(dict.fromkeys(public))))
         for g, specs in generics.items():
@@ -5462,12 +5706,22 @@ HOF_REDUCE = {"sum": "sum", "prod": "product", "maximum": "maxval", "minimum": "
 HOF_NAMES = set(HOF_REDUCE) | {"map", "filter", "findall", "findfirst", "findlast"}
 
 
+def value_symbols(n):
+    """The variable names used in n (field names, as in K.Hs, are not variables)."""
+    if is_sym(n):
+        yield n["s"]
+    elif is_expr(n):
+        if hd(n) in ("function", "->"):
+            return
+        if field_access(n):
+            yield from value_symbols(A(n)[0])
+            return
+        for a in A(n):
+            yield from value_symbols(a)
+
+
 def free_symbols(n, bound):
-    out = set()
-    for x in walk(n):
-        if is_sym(x) and x["s"] not in bound:
-            out.add(x["s"])
-    return out
+    return {x for x in value_symbols(n) if x not in bound}
 
 
 def is_unit_range(t):
@@ -5779,10 +6033,30 @@ def mutation_info(body, tr):
     return mutated, rebound, grown
 
 
+def expand_tuple_assignments(stmts):
+    """(a, b) = (x, y) -> a = x; b = y, when no right side uses a left-side
+    name (then the order does not matter)."""
+    out = []
+    for s in stmts:
+        if is_expr(s, "=") and is_expr(A(s)[0], "tuple") and is_expr(A(s)[1], "tuple") \
+                and len(A(A(s)[0])) == len(A(A(s)[1])) and all(is_sym(t) for t in A(A(s)[0])):
+            names = {t["s"] for t in A(A(s)[0])}
+            if not any(x in names for r in A(A(s)[1]) for x in value_symbols(r)):
+                out.extend({"h": "=", "a": [t, r]} for t, r in zip(A(A(s)[0]), A(A(s)[1])))
+                continue
+        out.append(s)
+    return out
+
+
 def assignment_count(body, name):
     """Number of statements that assign to (rebind) variable name."""
     n = 0
     for x in walk(body):
+        if is_expr(x, "=") and is_expr(A(x)[0], "tuple") and is_expr(A(x)[1], "tuple"):
+            for t in A(A(x)[0]):
+                if is_sym(t, name):
+                    n += 1
+            continue
         if is_expr(x, "=", "+=", "-=", "*=", "/=", "^=", "÷=", "local", "global"):
             targets = A(A(x)[0]) if is_expr(A(x)[0], "tuple") else [A(x)[0]]
             if hd(x) in ("local", "global"):

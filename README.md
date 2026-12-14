@@ -108,15 +108,21 @@ helpers use default integers throughout.
   elementwise; `do` blocks likewise
 * local one-expression functions and lambdas assigned to variables are inlined
   where called (so closures see their captured variables)
-* a function passed to a translated procedure becomes a `procedure(name)`
-  argument; a lambda passed that way becomes a module function
+* local functions with several statements, and closures used as values,
+  become internal procedures of the enclosing procedure (`contains`), which
+  see its variables by host association just as a Julia closure does
+* a function passed to a translated procedure becomes a procedure argument,
+  with the interface of the function passed (an abstract interface when it
+  is an internal procedure); a lambda that captures nothing becomes a module
+  function
 
 **Strings and I/O**
 * `println`, `print`, `@printf` (formats converted), also with an `io`
   argument; `@sprintf` into a string; `string(x)` and `"$x"`; `*` and `^` on
   strings; symbols such as `:triu` become character constants
 
-**Also**: Unicode names are transliterated (`αmax` becomes `alphamax`); names
+**Also**: a `# j2f: skip` comment on the line before a definition marks it as
+Julia-only (not translated); Unicode names are transliterated (`αmax` becomes `alphamax`); names
 that clash with Fortran intrinsics or (case-insensitively) with each other
 are renamed, with a note; procedures that can be `pure` are marked `pure`;
 long lines are continued and long comments wrapped.
@@ -166,10 +172,11 @@ python julia_to_fortran.py examples/infer/infer_lib.jl --infer examples/infer/in
   runs it, and compares all numbers printed by the two programs; `--infer`
   and `--split` also test those modes.
 * `tests/cones/make_cone_test.py path/to/Clarabel.jl/src [--infer]`: checks
-  translated Clarabel code numerically. It builds a test from Clarabel's own
-  nonnegative and second-order cone operation files (plus the few definitions
-  they need), runs it in Julia, translates, compiles and runs the Fortran, and
-  compares every printed number. Clarabel's source is read from your copy; it
+  translated Clarabel code numerically. It builds two tests from Clarabel's
+  own cone operation files (nonnegative and second-order cones; exponential
+  and power cones), plus the few definitions they need, runs them in Julia,
+  translates, compiles and runs the Fortran, and compares every printed
+  number. Clarabel's source is read from your copy; it
   is not part of this repository.
 * `proc_errors.py file.f90`: compiles a translation with
   `gfortran -fsyntax-only` and lists each procedure with its number of
@@ -186,12 +193,12 @@ python julia_to_fortran.py examples/infer/infer_lib.jl --infer examples/infer/in
   `QDLDL_solve`, the permutations) and the workspace constructor compile; the
   high-level API (AMD ordering, `Diagonal`, `triu` of dense matrices) needs
   manual work.
-* Clarabel.jl's nonnegative and second-order cone operations
-  (`update_scaling!`, `step_length`, `compute_barrier`, `mul_W!`, ...)
-  translate without TODO marks and give the same results as Julia
-  (`tests/cones`).
+* Clarabel.jl's cone operations for the nonnegative, second-order,
+  exponential and power cones (`update_scaling!`, `step_length`,
+  `compute_barrier`, `mul_Hs!`, ...) translate and give the same results as
+  Julia (`tests/cones`).
 * Clarabel.jl as a whole, without the MathOptInterface, JSON, Python and
   printing files and with `--infer` (driver: `examples/infer/clarabel_driver.jl`):
-  about 690 procedures, of which about 460 compile with no errors and about
-  400 also have no TODO marks. Most of the rest is the chordal decomposition
+  about 710 procedures, of which about 500 compile with no errors and about
+  450 also have no TODO marks. Most of the rest is the chordal decomposition
   (sets, dictionaries, iterators) and code around MathOptInterface.
