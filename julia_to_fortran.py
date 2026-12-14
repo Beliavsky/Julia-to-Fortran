@@ -2837,7 +2837,11 @@ class Translator:
                 self.main_tys[jn] = v.ty
         if not final:
             return None
-        out = ["program main", f"use {self.module_name}", "implicit none"]
+        out = ["program main", f"use {self.module_name}"]
+        used_ieee = sorted(set(re.findall(r"\b(ieee_\w+)", "\n".join(ctx.lines))))
+        if used_ieee:
+            out.append(f"use, intrinsic :: ieee_arithmetic, only: {', '.join(used_ieee)}")
+        out.append("implicit none")
         for jn in ctx.order:
             v = ctx.vars[jn]
             t = v.ty
@@ -3561,6 +3565,17 @@ class Translator:
             ctx.ind += 1
             closers.append("end do")
             return closers
+        if is_sym(var) and call_name(it) == "CartesianIndices" and len(A(it)) == 2:
+            # for I in CartesianIndices(a): nested loops, the first index innermost
+            arr = self.expr(ctx, A(it)[1])
+            ivs = [ctx.var(f"{var['s']}_{d + 1}", INT) for d in range(max(arr.ty.rank, 1))]
+            for d in reversed(range(len(ivs))):
+                ctx.emit(f"do {ivs[d].fname} = 1, size({arr.code}, {d + 1})")
+                ctx.ind += 1
+                closers.append("end do")
+            ctx.tuple_vars = getattr(ctx, "tuple_vars", {})
+            ctx.tuple_vars[var["s"]] = [(None, v) for v in ivs]
+            return closers
         # iterate over the elements of an array
         arr = self.iterable(ctx, it)
         m = self.iterate_method(arr.ty) if is_sym(var) else None
@@ -3648,6 +3663,23 @@ class Translator:
         return None
 
     def assign(self, ctx, lhs, rhs, broadcast=False):
+        if is_expr(lhs, "ref") and len(A(lhs)) == 1:
+            lhs = A(lhs)[0]        # x[] = v for a zero-dimensional array (a scalar)
+        vw = self.view_of(ctx, lhs, rhs)
+        if vw is not None:
+            # a view: its uses are translated in terms of the array it views
+            ctx.views = getattr(ctx, "views", {})
+            ctx.views[lhs["s"]] = vw
+            return
+        if is_expr(lhs, "ref") and is_sym(A(lhs)[0]) and A(lhs)[0]["s"] in getattr(ctx, "views", {}):
+            node = self.view_index(ctx, A(lhs)[0]["s"], A(lhs)[1:])
+            if node is not None:
+                self.assign(ctx, node, rhs, broadcast)
+                return
+        if is_sym(lhs) and ctx.proc is not None and ctx.proc.body is not None:
+            sh = self.static_shape(ctx, rhs) if assignment_count(ctx.proc.body, lhs["s"]) == 1 else None
+            if sh is not None:
+                ctx.var(lhs["s"]).shape_hint = sh
         if self.tuple_var_assign(ctx, lhs, rhs):
             return
         if is_expr(lhs, "ref") and len(A(lhs)) >= 2:
@@ -3657,6 +3689,8 @@ class Translator:
                 args = [A(lhs)[0], rhs] + self.custom_index_args(ctx, A(lhs)[0], bt, A(lhs)[1:])
                 self.call_stmt(ctx, {"h": "call", "a": [{"s": "setindex!"}] + args})
                 return
+        if is_expr(lhs, "tuple") and call_name(rhs) == "Tuple" and len(A(rhs)) == 2 and is_sym(A(rhs)[1]):
+            rhs = A(rhs)[1]       # Tuple(I) of a Cartesian index
         if is_expr(lhs, "tuple") and is_sym(rhs) and self.tuple_parts(ctx, rhs["s"]) is not None:
             # a, b, c = t for a tuple held as separate variables
             parts = self.tuple_parts(ctx, rhs["s"])
@@ -4338,6 +4372,18 @@ class Translator:
             p = self.f_sortperm(ctx, pos, kw)
             ctx.emit(f"{a.code} = {a.code}({p.code})")
             return
+        if name == "shuffle!" and pos:
+            g, rest = self.rng_arg(ctx, pos)
+            a = self.expr(ctx, rest[0])
+            h = "j2f_shuffle_i" if a.ty.base == "integer" else "j2f_shuffle_r"
+            self.helpers.add(h)
+            ctx.emit(f"call {h}({g}, {a.code})")
+            return
+        if name in ("Random.seed!", "seed!") and pos:
+            self.uses_rng = True
+            self.helpers.add("j2f_rng_new")
+            ctx.emit(f"j2f_default_rng = j2f_rng_new({self.expr(ctx, pos[-1]).code})")
+            return
         if name == "pushfirst!" and len(pos) >= 2:
             a = self.expr(ctx, pos[0])
             vs = [convert_to(self.expr(ctx, x), a.ty.elem()).code for x in pos[1:]]
@@ -4422,6 +4468,24 @@ class Translator:
         ctx.emit(f"! {e.code}")
 
     def call_args(self, ctx, m, pos, kw, arg_es=None):
+        vk = next((k for k, q in enumerate(q for q in m.params if not q.keyword)
+                   if getattr(q, "vararg", False)), None) if m is not None else None
+        if vk is not None:
+            # f(a, b, c) for f(xs...): the extra arguments as an array
+            extra = list(pos[vk:])
+            if len(extra) == 1 and is_expr(extra[0], "..."):
+                packed = A(extra[0])[0]
+                e = self.expr(ctx, packed)
+            elif extra:
+                e = self.array_lit(ctx, extra)
+            else:
+                vp = [q for q in m.params if not q.keyword][vk]
+                t = vp.ty if vp.ty is not None and vp.ty.known else (vp.callsite or INT.r(1))
+                e = E(f"[{t.elem().decl()} ::]", t.elem().r(1))
+            pos = list(pos[:vk]) + [{"s": "#varargs"}]
+            ctx.vars["#varargs"] = Var("#varargs", e.code, e.ty, "local")
+            arg_es = [self.expr(ctx, a) for a in pos]
+            del ctx.vars["#varargs"]
         if arg_es is None:
             arg_es = [self.expr(ctx, a) for a in pos]
         out = []
@@ -4865,6 +4929,8 @@ class Translator:
                 j2f_helpers.DEPS[fn] = []
             self.helpers.add(fn)
             return E(fn, Ty("function", 0, fn))
+        if s in getattr(ctx, "views", {}):
+            return self.expr(ctx, self.view_value(ctx, s))
         if s == "im" and ctx.lookup(s) is None:
             return E("(0.0_dp, 1.0_dp)", CPLX)      # the imaginary unit
         if s == "ARGS" and ctx.lookup(s) is None:
@@ -5044,11 +5110,26 @@ class Translator:
 
     def index(self, ctx, n):
         a = A(n)
+        if is_sym(a[0]) and a[0]["s"] in getattr(ctx, "views", {}) and len(a) >= 2:
+            node = self.view_index(ctx, a[0]["s"], [substitute(i, {"end": {"h": "call", "a": [
+                {"s": "length"}, a[0]]}}) if len(a) == 2 else i for i in a[1:]])
+            if node is not None:
+                return self.index(ctx, node)
+        if len(a) == 3 and call_name(a[0]) == "LinearIndices" and len(A(a[0])) == 2:
+            # LinearIndices(x)[i, j]
+            x = self.expr(ctx, A(a[0])[1])
+            i, j = self.expr(ctx, a[1]), self.expr(ctx, a[2])
+            return E(f"({paren(j, P_ADD)} - 1) * size({x.code}, 1) + {paren(i, P_ADD)}", INT, P_ADD)
         if len(a) >= 2 and not is_sym(a[0], "#bcarr"):
             bt = self.expr(ctx, a[0]).ty
             if self.user_method_for("getindex", bt) is not None:
                 # x[i] with the package's getindex for x's type
                 return self.user_call(ctx, "getindex", [a[0]] + self.custom_index_args(ctx, a[0], bt, a[1:]), [])
+        if len(a) == 2 and is_sym(a[1]) and self.tuple_parts(ctx, a[1]["s"]) is not None \
+                and self.expr(ctx, a[0]).ty.rank == len(self.tuple_parts(ctx, a[1]["s"])):
+            # x[I] for a Cartesian index I
+            return self.index(ctx, {"h": "ref", "a": [a[0]] + [{"s": v.jname} for _, v in
+                                                                 self.tuple_parts(ctx, a[1]["s"])]})
         if len(a) == 2 and is_sym(a[0]) and is_int(a[1]):
             parts = self.tuple_parts(ctx, a[0]["s"])
             if parts is not None and 1 <= int(a[1]["i"]) <= len(parts):
@@ -6067,7 +6148,150 @@ class Translator:
                     return E(f"{paren(a, prec)} {fop} {paren(b, prec + 0.5)}", rt, prec)
         return None
 
+    def view_of(self, ctx, lhs, rhs):
+        """b = reshape(a, m, n) / vec(a) / transpose(a) / a', with a and b
+        each assigned once: in Julia b shares a's memory. Returns the view
+        record (kind, root name, dims) or None."""
+        if not is_sym(lhs) or ctx.proc is None or ctx.proc.body is None:
+            return None
+        body = ctx.proc.body
+        if assignment_count(body, lhs["s"]) != 1:
+            return None
+        cn = call_name(rhs)
+        src = A(rhs)[1] if cn in ("reshape", "vec", "transpose") and len(A(rhs)) >= 2 else (
+            A(rhs)[0] if is_expr(rhs, "'") else None)
+        if src is None or not is_sym(src):
+            return None
+        # a view of a view: of its root
+        parent = getattr(ctx, "views", {}).get(src["s"])
+        root = parent[1] if parent is not None else src["s"]
+        rv = ctx.lookup(root)
+        if rv is None or rv.ty.base not in ("integer", "real", "logical", "complex") \
+                or assignment_count(body, root) > 1:
+            return None
+        if cn == "reshape":
+            dims = A(rhs)[2:]
+            if len(dims) == 1 and is_expr(dims[0], "tuple"):
+                dims = A(dims[0])
+            if len(dims) != 2 or rv.ty.rank != 1 or parent is not None:
+                return None
+            return ("reshape", root, dims)
+        if cn == "vec":
+            if parent is not None and parent[0] == "reshape":
+                return ("vec", root, None)
+            return ("vec", root, None) if rv.ty.rank == 1 else None
+        if rv.ty.rank == 2 and parent is None:
+            return ("transpose", root, None)
+        return None
+
+    def view_index(self, ctx, name, idx):
+        """The node for view[idx...] in terms of the root array."""
+        kind, root, dims = ctx.views[name]
+        r = {"s": root}
+        if kind == "vec":
+            return {"h": "ref", "a": [r] + idx}
+        if kind == "transpose" and len(idx) == 2:
+            return {"h": "ref", "a": [r, idx[1], idx[0]]}
+        if kind == "reshape" and len(idx) == 2:
+            lin = {"h": "call", "a": [{"s": "+"}, {"h": "call", "a": [{"s": "*"}, {"h": "call", "a": [
+                {"s": "-"}, idx[1], {"i": "1"}]}, dims[0]]}, idx[0]]}
+            return {"h": "ref", "a": [r, lin]}
+        if kind == "reshape" and len(idx) == 1:
+            return {"h": "ref", "a": [r] + idx}
+        return None
+
+    def view_value(self, ctx, name):
+        kind, root, dims = ctx.views[name]
+        r = {"s": root}
+        if kind == "vec":
+            return r
+        if kind == "transpose":
+            return {"h": "call", "a": [{"s": "transpose"}, r]}
+        return {"h": "call", "a": [{"s": "reshape"}, r] + dims}
+
+    def static_shape(self, ctx, n):
+        """The array shape of n when it is evident here (matrix literals,
+        reshape with literal sizes, vector literals, variables assigned
+        them, and broadcasts of those), else None. Dimensions may be None
+        (unknown)."""
+        if is_sym(n):
+            v = ctx.lookup(n["s"])
+            return getattr(v, "shape_hint", None) if v is not None else None
+        h = hd(n) if is_expr(n) else None
+        if h == "vect":
+            return (len(A(n)),)
+        if h == "vcat" and A(n) and all(is_expr(r, "row") for r in A(n)):
+            return (len(A(n)), len(A(A(n)[0])))
+        if h == "hcat" and all(not is_expr(x, "vect") for x in A(n)):
+            return (1, len(A(n)))
+        if call_name(n) == "reshape" and len(A(n)) >= 3:
+            dims = A(n)[2:]
+            if len(dims) == 1 and is_expr(dims[0], "tuple"):
+                dims = A(dims[0])
+            return tuple(int(d["i"]) if is_int(d) else None for d in dims)
+        if is_expr(n, "call") and qname(A(n)[0]) and qname(A(n)[0]).startswith(".") and len(A(n)) == 3:
+            return self.bcast_shape(self.static_shape(ctx, A(n)[1]), self.static_shape(ctx, A(n)[2]))
+        return None
+
+    @staticmethod
+    def bcast_shape(a, b):
+        if a is None or b is None:
+            return None
+        r = max(len(a), len(b))
+        a2, b2 = a + (1,) * (r - len(a)), b + (1,) * (r - len(b))
+        out = []
+        for x, y in zip(a2, b2):
+            out.append(y if x == 1 else x if y == 1 else (x if x is not None else y))
+        return tuple(out)
+
+    def broadcast_expand(self, ctx, op, pos):
+        """a .op b where Julia expands singleton dimensions (a vector against a
+        matrix, a 1xn row, reshape(x, 1, n, 1) ...): spread the operands to
+        the common shape. None when no expansion is needed or known."""
+        ea, eb = self.expr(ctx, pos[0]), self.expr(ctx, pos[1])
+        ra, rb = ea.ty.rank, eb.ty.rank
+        if ra == 0 or rb == 0 or not ea.ty.known or not eb.ty.known:
+            return None
+        sa, sb = self.static_shape(ctx, pos[0]), self.static_shape(ctx, pos[1])
+        r = max(ra, rb)
+        sa = (tuple(sa) if sa else (None,) * ra) + (1,) * (r - ra)
+        sb = (tuple(sb) if sb else (None,) * rb) + (1,) * (r - rb)
+        if len(sa) != r or len(sb) != r:
+            return None
+        if ra == rb and not any((x == 1) != (y == 1) for x, y in zip(sa, sb)):
+            return None
+        codes = []
+        for e, sh, rk, other, osh, ork in ((ea, sa, ra, eb, sb, rb), (eb, sb, rb, ea, sa, ra)):
+            code = e.code
+            if not is_simple_designator(code) or not self.is_var_code(ctx, code):
+                tv = ctx.tmp(e.ty, "bc")
+                ctx.emit(f"{tv.fname} = {code}")
+                code = tv.fname
+            expand = [d for d in range(r) if sh[d] == 1 and osh[d] != 1]
+            if not expand:
+                codes.append(code)
+                continue
+            # take index 1 in the singleton dimensions (of the operand's own rank)
+            subs = [("1" if d in expand else ":") for d in range(rk)]
+            src = f"{code}({', '.join(subs)})" if any(x == "1" for x in subs) else code
+            for d in expand:
+                n = str(osh[d]) if osh[d] is not None else f"size({other.code}, {d + 1})"
+                src = f"spread({src}, {d + 1}, {n})"
+            codes.append(src)
+        ty_a, ty_b = ea.ty.r(r), eb.ty.r(r)
+        ctx.vars["#bca"] = Var("#bca", codes[0], ty_a, "local")
+        ctx.vars["#bcb"] = Var("#bcb", codes[1], ty_b, "local")
+        try:
+            return self.binop(ctx, op, {"s": "#bca"}, {"s": "#bcb"}, dotted=True)
+        finally:
+            del ctx.vars["#bca"], ctx.vars["#bcb"]
+
     def operator(self, ctx, op, pos, dotted=False):
+        if dotted and len(pos) == 2 and op in ("+", "-", "*", "/", "^", "==", "!=", "<", ">", "<=", ">=", "&", "|") \
+                and not getattr(ctx, "no_hoist", 0):
+            r = self.broadcast_expand(ctx, op, pos)
+            if r is not None:
+                return r
         if len(pos) == 2 and not dotted and op in FORTRAN_OPERATORS and getattr(self, "op_overloads", None):
             r = self.overloaded(ctx, op, pos)
             if r is not None:
@@ -6096,6 +6320,9 @@ class Translator:
         if len(pos) == 2:
             if op == ":":
                 a, b = self.expr(ctx, pos[0]), self.expr(ctx, pos[1])
+                if "real" in (a.ty.base, b.ty.base):
+                    return self.helper_call("j2f_frange", f"j2f_frange({as_real(a).code}, 1.0_dp, "
+                                            f"{as_real(b).code})", REAL.r(1))
                 self.helpers.add("j2f_range")
                 return E(f"j2f_range({a.code}, {b.code})", INT.r(1))
             if op == "*" and not dotted:
@@ -6103,6 +6330,9 @@ class Translator:
             return self.binop(ctx, op, pos[0], pos[1], dotted)
         if op == ":" and len(pos) == 3:
             a, s, b = (self.expr(ctx, x) for x in pos)
+            if "real" in (a.ty.base, s.ty.base, b.ty.base):
+                return self.helper_call("j2f_frange", f"j2f_frange({as_real(a).code}, {as_real(s).code}, "
+                                        f"{as_real(b).code})", REAL.r(1))
             self.helpers.add("j2f_range")
             return E(f"j2f_range({a.code}, {b.code}, {s.code})", INT.r(1))
         ctx.todo(f"operator {op} with {len(pos)} arguments")
@@ -6295,6 +6525,13 @@ class Translator:
             return E(f"{left} {op} {paren(b, P_ADD + 0.5)}", t, P_ADD)
         if op in ("*",):
             return E(f"{paren(a, P_MUL)} * {paren(b, P_MUL + 0.5)}", promote(a.ty, b.ty), P_MUL)
+        if op == "/" and re.fullmatch(r"-?0(\.0+)?(_dp)?", b.code) and re.fullmatch(
+                r"-?\d+(\.\d*)?(e[-+]?\d+)?(_dp)?", a.code):
+            # a constant divided by zero: NaN or Inf (gfortran rejects the expression)
+            av = float(a.code.replace("_dp", ""))
+            if av == 0:
+                return self.special_const(ctx, "NaN")
+            return self.special_const(ctx, "Inf", neg=av < 0)
         if op == "/":
             if b.ty.rank > 0 and not dotted:
                 ctx.todo("division by an array (right division)")
@@ -6395,7 +6632,8 @@ class Translator:
         return E(f"shape({e.code})", INT.r(1))
 
     def f_ndims(self, ctx, pos, kw):
-        return E(f"rank({self.expr(ctx, pos[0]).code})", INT)
+        e = self.expr(ctx, pos[0])
+        return E(str(e.ty.rank), INT) if e.ty.known else E(f"rank({e.code})", INT)
 
     def f_isempty(self, ctx, pos, kw):
         r = self.f_isempty_stateful(ctx, pos)
@@ -7467,7 +7705,22 @@ class Translator:
 
     def f_fill(self, ctx, pos, kw):
         v = self.expr(ctx, pos[0])
+        if len(pos) == 1:
+            return v      # fill(x): a zero-dimensional array, held as a scalar
         return self.filled(ctx, v.ty, pos[1:], v.code)
+
+    def f_dropdims(self, ctx, pos, kw):
+        e = self.expr(ctx, pos[0])
+        dims = dict(kw).get("dims")
+        if dims is None or e.ty.rank == 0:
+            return None
+        ds = [int(d["i"]) for d in (A(dims) if is_expr(dims, "tuple") else [dims]) if is_int(d)]
+        keep = [d for d in range(1, e.ty.rank + 1) if d not in ds]
+        if not is_simple_designator(e.code):
+            tv = ctx.tmp(e.ty, "arr")
+            ctx.emit(f"{tv.fname} = {e.code}")
+            e = E(tv.fname, e.ty)
+        return E(f"reshape({e.code}, [{', '.join(f'size({e.code}, {d})' for d in keep)}])", e.ty.r(len(keep)))
 
     def f_similar(self, ctx, pos, kw):
         e = self.expr(ctx, pos[0])
@@ -7935,8 +8188,24 @@ end function {dn}_new""",
     def f_setdiff(self, ctx, pos, kw):
         return self.set_op(ctx, "setdiff", pos)
 
+    def f_LinRange(self, ctx, pos, kw):
+        if len(pos) == 3:
+            a, b = as_real(self.expr(ctx, pos[0])), as_real(self.expr(ctx, pos[1]))
+            n = self.expr(ctx, pos[2])
+            return self.helper_call("j2f_linrange", f"j2f_linrange({a.code}, {b.code}, {n.code})", REAL.r(1))
+        return None
+
+    def f_signbit(self, ctx, pos, kw):
+        e = as_real(self.expr(ctx, pos[0]))
+        return E(f"sign(1.0_dp, {e.code}) < 0.0_dp", LOG, P_CMP)
+
     def f_isequal(self, ctx, pos, kw):
         if len(pos) == 2:
+            x, y = self.expr(ctx, pos[0]), self.expr(ctx, pos[1])
+            if x.ty.rank == 0 and y.ty.rank == 0 and "real" in (x.ty.base, y.ty.base):
+                # signed zeros differ, NaN equals NaN
+                return self.helper_call("j2f_isequal_r", f"j2f_isequal_r({as_real(x).code}, {as_real(y).code})",
+                                        LOG)
             return self.operator(ctx, "==", pos)
         return None
 
@@ -8060,13 +8329,77 @@ end function {dn}_new""",
         ctx.todo("time(): use cpu_time or system_clock")
         return E("0.0_dp", REAL)
 
+    def rng_arg(self, ctx, pos):
+        """(generator code, remaining arguments): an explicit generator (a
+        j2f_rng) or the module's default one."""
+        if pos:
+            e = self.expr(ctx, pos[0])
+            if e.ty.dname == "j2f_rng":
+                return e.code, pos[1:]
+        self.uses_rng = True
+        return "j2f_default_rng", pos
+
+    def f_MersenneTwister(self, ctx, pos, kw):
+        self.uses_rng = True
+        seed = self.expr(ctx, pos[0]).code if pos else "0"
+        return self.helper_call("j2f_rng_new", f"j2f_rng_new({seed})", Ty("derived", 0, "j2f_rng"))
+
+    f_Xoshiro = f_MersenneTwister
+
+    def f_seed_b(self, ctx, pos, kw):
+        return None
+
     def f_rand(self, ctx, pos, kw):
-        ctx.todo("rand(): use random_number")
-        return E("0.0_dp", REAL)
+        g, rest = self.rng_arg(ctx, pos)
+        where = ctx.proc.where if ctx.proc else {}
+        if rest and (call_name(rest[0]) == ":" or (self.expr(ctx, rest[0]).ty.rank == 1
+                                                    and not self.is_type_node(rest[0], where))):
+            # rand(rng, 1:6[, n]) or rand(rng, collection[, n]): random elements
+            coll = self.expr(ctx, rest[0])
+            if len(rest) == 2:
+                n = self.expr(ctx, rest[1])
+                return self.helper_call("j2f_rand_pick_n" + ("_i" if coll.ty.base == "integer" else "_r"),
+                                        f"j2f_rand_pick_n{'_i' if coll.ty.base == 'integer' else '_r'}"
+                                        f"({g}, {coll.code}, {n.code})", coll.ty)
+            h = "j2f_rand_pick_i" if coll.ty.base == "integer" else "j2f_rand_pick_r"
+            return self.helper_call(h, f"{h}({g}, {coll.code})", coll.ty.elem())
+        if rest and self.is_type_node(rest[0], where):
+            rest = rest[1:]
+        if not rest:
+            return self.helper_call("j2f_rand1", f"j2f_rand1({g})", REAL)
+        n = self.expr(ctx, rest[0])
+        return self.helper_call("j2f_randv", f"j2f_randv({g}, {n.code})", REAL.r(1))
 
     def f_randn(self, ctx, pos, kw):
-        ctx.todo("randn(): needs a normal random number generator")
-        return E("0.0_dp", REAL)
+        g, rest = self.rng_arg(ctx, pos)
+        where = ctx.proc.where if ctx.proc else {}
+        if rest and self.is_type_node(rest[0], where):
+            rest = rest[1:]
+        if not rest:
+            return self.helper_call("j2f_randn1", f"j2f_randn1({g})", REAL)
+        n = self.expr(ctx, rest[0])
+        return self.helper_call("j2f_randnv", f"j2f_randnv({g}, {n.code})", REAL.r(1))
+
+    def f_randperm(self, ctx, pos, kw):
+        g, rest = self.rng_arg(ctx, pos)
+        n = self.expr(ctx, rest[0])
+        return self.helper_call("j2f_randperm", f"j2f_randperm({g}, {n.code})", INT.r(1))
+
+    def f_range(self, ctx, pos, kw):
+        kws = dict(kw)
+        if len(pos) == 2 and "length" in kws:
+            a, b = as_real(self.expr(ctx, pos[0])), as_real(self.expr(ctx, pos[1]))
+            n = self.expr(ctx, kws["length"])
+            return self.helper_call("j2f_linrange", f"j2f_linrange({a.code}, {b.code}, {n.code})", REAL.r(1))
+        if len(pos) == 1 and "stop" in kws and "length" in kws:
+            return self.f_range(ctx, [pos[0], kws["stop"]], [("length", kws["length"])])
+        return None
+
+    def f_step(self, ctx, pos, kw):
+        e = self.expr(ctx, pos[0])
+        if e.ty.rank == 1:
+            return E(f"({e.code}(2) - {e.code}(1))", e.ty.elem())
+        return None
 
     # ---- output
     def translate(self):
@@ -8203,6 +8536,12 @@ end function {dn}_new""",
             mod.append("")
             mod.extend(FACTORIZATIONS[dn][0].split("\n"))
             public.append(dn)
+        if getattr(self, "uses_rng", False) or "j2f_rng_new" in self.helpers:
+            mod.append("")
+            mod.extend(["type :: j2f_rng", "   ! a random number generator (xorshift64; not Julia's stream)",
+                        "   integer(selected_int_kind(18)) :: s = 88172645463325252_8", "end type j2f_rng"])
+            mod.append("type(j2f_rng), public :: j2f_default_rng")
+            public.append("j2f_rng")
         gdecls = []
         for g in sorted(getattr(self, "module_vars", ())):
             t = self.main_tys.get(g, UNK) if hasattr(self, "main_tys") else UNK
@@ -8884,8 +9223,11 @@ def make_param(a, keyword=False):
             return Param(A(a)[0]["s"], A(a)[1], default, keyword)
         if len(A(a)) == 1:
             return Param("unused_" + jstr(A(a)[0]).replace("{", "_").replace("}", ""), A(a)[0], default, keyword)
-    if is_expr(a, "..."):
-        return None
+    if is_expr(a, "...") and not keyword and is_sym(A(a)[0]):
+        # f(xs...): the extra arguments as one array
+        prm = Param(A(a)[0]["s"], None, default, keyword)
+        prm.vararg = True
+        return prm
     return None
 
 

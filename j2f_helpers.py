@@ -2079,6 +2079,201 @@ pure function j2f_matpow_i(a, k) result(p)
 end function j2f_matpow_i
 """)
 
+helper("j2f_frange", """
+pure function j2f_frange(a, st, b) result(r)
+   ! Julia a:st:b for floats
+   real(dp), intent(in) :: a, st, b
+   real(dp), allocatable :: r(:)
+   integer :: i, n
+   n = max(0, floor((b - a) / st * (1.0_dp + 1.0e-14_dp)) + 1)
+   r = [(a + (i - 1) * st, i = 1, n)]
+end function j2f_frange
+""")
+
+helper("j2f_linrange", """
+pure function j2f_linrange(a, b, n) result(r)
+   ! Julia range(a, b; length = n)
+   real(dp), intent(in) :: a, b
+   integer, intent(in) :: n
+   real(dp) :: r(n)
+   integer :: i
+   if (n == 1) then
+      r = a
+   else
+      r = [(a + (i - 1) * (b - a) / (n - 1), i = 1, n)]
+      r(n) = b
+   end if
+end function j2f_linrange
+""")
+
+helper("j2f_rng_new", """
+function j2f_rng_new(seed) result(g)
+   ! a generator seeded with seed (MersenneTwister(seed) in Julia; the
+   ! numbers differ from Julia's)
+   integer, intent(in) :: seed
+   type(j2f_rng) :: g
+   integer :: i
+   g%s = 88172645463325252_8 + int(seed, kind(g%s)) * 2654435761_8
+   if (g%s == 0) g%s = 1
+   do i = 1, 10
+      g%s = ieor(g%s, shiftl(g%s, 13))
+      g%s = ieor(g%s, shiftr(g%s, 7))
+      g%s = ieor(g%s, shiftl(g%s, 17))
+   end do
+end function j2f_rng_new
+""")
+
+helper("j2f_rand1", """
+function j2f_rand1(g) result(x)
+   ! Julia rand(rng): a Float64 in [0, 1)
+   type(j2f_rng), intent(inout) :: g
+   real(dp) :: x
+   g%s = ieor(g%s, shiftl(g%s, 13))
+   g%s = ieor(g%s, shiftr(g%s, 7))
+   g%s = ieor(g%s, shiftl(g%s, 17))
+   x = real(shiftr(g%s, 11), dp) * 2.0_dp**(-53)
+end function j2f_rand1
+""")
+
+helper("j2f_randv", """
+function j2f_randv(g, n) result(x)
+   ! Julia rand(rng, n)
+   type(j2f_rng), intent(inout) :: g
+   integer, intent(in) :: n
+   real(dp) :: x(n)
+   integer :: i
+   do i = 1, n
+      x(i) = j2f_rand1(g)
+   end do
+end function j2f_randv
+""", deps=["j2f_rand1"])
+
+helper("j2f_randn1", """
+function j2f_randn1(g) result(x)
+   ! Julia randn(rng): a standard normal number (Box-Muller)
+   type(j2f_rng), intent(inout) :: g
+   real(dp) :: x, u1, u2
+   u1 = 1.0_dp - j2f_rand1(g)
+   u2 = j2f_rand1(g)
+   x = sqrt(-2.0_dp * log(u1)) * cos(2.0_dp * acos(-1.0_dp) * u2)
+end function j2f_randn1
+""", deps=["j2f_rand1"])
+
+helper("j2f_randnv", """
+function j2f_randnv(g, n) result(x)
+   ! Julia randn(rng, n)
+   type(j2f_rng), intent(inout) :: g
+   integer, intent(in) :: n
+   real(dp) :: x(n)
+   integer :: i
+   do i = 1, n
+      x(i) = j2f_randn1(g)
+   end do
+end function j2f_randnv
+""", deps=["j2f_randn1"])
+
+helper("j2f_rand_pick_i", """
+function j2f_rand_pick_i(g, c) result(x)
+   ! Julia rand(rng, collection): a random element
+   type(j2f_rng), intent(inout) :: g
+   integer, intent(in) :: c(:)
+   integer :: x
+   x = c(1 + min(size(c) - 1, int(j2f_rand1(g) * size(c))))
+end function j2f_rand_pick_i
+""", deps=["j2f_rand1"])
+
+helper("j2f_rand_pick_r", """
+function j2f_rand_pick_r(g, c) result(x)
+   ! Julia rand(rng, collection): a random element
+   type(j2f_rng), intent(inout) :: g
+   real(dp), intent(in) :: c(:)
+   real(dp) :: x
+   x = c(1 + min(size(c) - 1, int(j2f_rand1(g) * size(c))))
+end function j2f_rand_pick_r
+""", deps=["j2f_rand1"])
+
+helper("j2f_rand_pick_n_i", """
+function j2f_rand_pick_n_i(g, c, n) result(x)
+   ! Julia rand(rng, collection, n)
+   type(j2f_rng), intent(inout) :: g
+   integer, intent(in) :: c(:), n
+   integer :: x(n), i
+   do i = 1, n
+      x(i) = j2f_rand_pick_i(g, c)
+   end do
+end function j2f_rand_pick_n_i
+""", deps=["j2f_rand_pick_i"])
+
+helper("j2f_rand_pick_n_r", """
+function j2f_rand_pick_n_r(g, c, n) result(x)
+   ! Julia rand(rng, collection, n)
+   type(j2f_rng), intent(inout) :: g
+   real(dp), intent(in) :: c(:)
+   integer, intent(in) :: n
+   real(dp) :: x(n)
+   integer :: i
+   do i = 1, n
+      x(i) = j2f_rand_pick_r(g, c)
+   end do
+end function j2f_rand_pick_n_r
+""", deps=["j2f_rand_pick_r"])
+
+helper("j2f_shuffle_i", """
+subroutine j2f_shuffle_i(g, a)
+   ! Julia shuffle!(rng, a) (Fisher-Yates)
+   type(j2f_rng), intent(inout) :: g
+   integer, intent(inout) :: a(:)
+   integer :: i, j, t
+   do i = size(a), 2, -1
+      j = 1 + min(i - 1, int(j2f_rand1(g) * i))
+      t = a(i)
+      a(i) = a(j)
+      a(j) = t
+   end do
+end subroutine j2f_shuffle_i
+""", deps=["j2f_rand1"])
+
+helper("j2f_shuffle_r", """
+subroutine j2f_shuffle_r(g, a)
+   ! Julia shuffle!(rng, a) (Fisher-Yates)
+   type(j2f_rng), intent(inout) :: g
+   real(dp), intent(inout) :: a(:)
+   integer :: i, j
+   real(dp) :: t
+   do i = size(a), 2, -1
+      j = 1 + min(i - 1, int(j2f_rand1(g) * i))
+      t = a(i)
+      a(i) = a(j)
+      a(j) = t
+   end do
+end subroutine j2f_shuffle_r
+""", deps=["j2f_rand1"])
+
+helper("j2f_randperm", """
+function j2f_randperm(g, n) result(p)
+   ! Julia randperm(rng, n)
+   type(j2f_rng), intent(inout) :: g
+   integer, intent(in) :: n
+   integer :: p(n), i
+   p = [(i, i = 1, n)]
+   call j2f_shuffle_i(g, p)
+end function j2f_randperm
+""", deps=["j2f_shuffle_i"])
+
+helper("j2f_isequal_r", """
+elemental function j2f_isequal_r(a, b) result(r)
+   ! Julia isequal(a, b) for floats: -0.0 and 0.0 differ, NaN equals NaN
+   use, intrinsic :: ieee_arithmetic, only: ieee_is_nan
+   real(dp), intent(in) :: a, b
+   logical :: r
+   if (ieee_is_nan(a) .or. ieee_is_nan(b)) then
+      r = ieee_is_nan(a) .and. ieee_is_nan(b)
+   else
+      r = a == b .and. (sign(1.0_dp, a) == sign(1.0_dp, b))
+   end if
+end function j2f_isequal_r
+""")
+
 helper("j2f_equal_i", """
 pure function j2f_equal_i(a, b) result(r)
    ! Julia a == b for integer vectors (same length and elements)
