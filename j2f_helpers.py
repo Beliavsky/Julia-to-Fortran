@@ -55,6 +55,34 @@ pure function j2f_cumsum(x) result(y)
 end function j2f_cumsum
 """)
 
+helper("j2f_cumsum_i", """
+pure function j2f_cumsum_i(x) result(y)
+   ! Julia cumsum() for an integer vector
+   integer, intent(in) :: x(:)
+   integer :: y(size(x))
+   integer :: i
+   if (size(x) == 0) return
+   y(1) = x(1)
+   do i = 2, size(x)
+      y(i) = y(i-1) + x(i)
+   end do
+end function j2f_cumsum_i
+""")
+
+helper("j2f_cumprod_i", """
+pure function j2f_cumprod_i(x) result(y)
+   ! Julia cumprod() for an integer vector
+   integer, intent(in) :: x(:)
+   integer :: y(size(x))
+   integer :: i
+   if (size(x) == 0) return
+   y(1) = x(1)
+   do i = 2, size(x)
+      y(i) = y(i-1) * x(i)
+   end do
+end function j2f_cumprod_i
+""")
+
 helper("j2f_cumprod", """
 pure function j2f_cumprod(x) result(y)
    ! Julia cumprod() for a real vector
@@ -104,13 +132,112 @@ end function j2f_cld
 
 helper("j2f_str_r", """
 function j2f_str_r(x) result(s)
-   ! Julia string(x) for a real (Fortran's g0 format, not Julia's shortest form)
+   ! Julia string(x) for a Float64: the shortest digits that read back as x,
+   ! in plain decimal form for 1e-4 <= |x| < 1e6, else as d.ddde[-]n
+   use, intrinsic :: ieee_arithmetic, only: ieee_is_nan, ieee_is_finite
    real(dp), intent(in) :: x
    character(len=:), allocatable :: s
-   character(len=64) :: buf
-   write(buf, "(g0)") x
-   s = trim(adjustl(buf))
+   character(len=40) :: buf, fmt
+   character(len=20) :: digits
+   real(dp) :: y
+   integer :: p, e, ios, k, n
+   if (ieee_is_nan(x)) then
+      s = "NaN"
+      return
+   end if
+   if (.not. ieee_is_finite(x)) then
+      s = merge("-Inf", " Inf", x < 0.0_dp)
+      s = trim(adjustl(s))
+      return
+   end if
+   if (x == 0.0_dp) then
+      s = merge("-0.0", " 0.0", sign(1.0_dp, x) < 0.0_dp)
+      s = trim(adjustl(s))
+      return
+   end if
+   do p = 1, 17
+      write(fmt, "(a,i0,a)") "(es30.", p - 1, "e4)"
+      write(buf, fmt) abs(x)
+      read(buf, *, iostat=ios) y
+      if (y == abs(x)) exit
+   end do
+   buf = adjustl(buf)
+   k = index(buf, "E")
+   read(buf(k+1:), *) e
+   digits = buf(1:1) // buf(3:k-1)
+   if (p == 1) digits = buf(1:1)
+   n = len_trim(digits)
+   do while (n > 1 .and. digits(n:n) == "0")
+      n = n - 1
+   end do
+   if (e >= -4 .and. e < 6) then
+      if (e >= 0) then
+         if (n <= e + 1) then
+            s = digits(1:n) // repeat("0", e + 1 - n) // ".0"
+         else
+            s = digits(1:e+1) // "." // digits(e+2:n)
+         end if
+      else
+         s = "0." // repeat("0", -e - 1) // digits(1:n)
+      end if
+   else
+      if (n == 1) then
+         s = digits(1:1) // ".0"
+      else
+         s = digits(1:1) // "." // digits(2:n)
+      end if
+      write(buf, "(i0)") e
+      s = s // "e" // trim(buf)
+   end if
+   if (x < 0.0_dp) s = "-" // s
 end function j2f_str_r
+""")
+
+helper("j2f_show_r", """
+function j2f_show_r(a) result(s)
+   ! Julia string(v) for a Float64 vector: [1.0, 2.5]
+   real(dp), intent(in) :: a(:)
+   character(len=:), allocatable :: s
+   integer :: i
+   s = "["
+   do i = 1, size(a)
+      if (i > 1) s = s // ", "
+      s = s // j2f_str_r(a(i))
+   end do
+   s = s // "]"
+end function j2f_show_r
+""", deps=["j2f_str_r"])
+
+helper("j2f_show_i", """
+function j2f_show_i(a) result(s)
+   ! Julia string(v) for an Int vector: [1, 2]
+   integer, intent(in) :: a(:)
+   character(len=:), allocatable :: s
+   character(len=32) :: buf
+   integer :: i
+   s = "["
+   do i = 1, size(a)
+      if (i > 1) s = s // ", "
+      write(buf, "(i0)") a(i)
+      s = s // trim(buf)
+   end do
+   s = s // "]"
+end function j2f_show_i
+""")
+
+helper("j2f_show_l", """
+function j2f_show_l(a) result(s)
+   ! Julia string(v) for a Bool vector: Bool[1, 0]
+   logical, intent(in) :: a(:)
+   character(len=:), allocatable :: s
+   integer :: i
+   s = "Bool["
+   do i = 1, size(a)
+      if (i > 1) s = s // ", "
+      s = s // merge("1", "0", a(i))
+   end do
+   s = s // "]"
+end function j2f_show_l
 """)
 
 helper("j2f_str_i", """
@@ -836,6 +963,730 @@ elemental function j2f_isapprox(a, b, atol, rtol) result(r)
 end function j2f_isapprox
 """)
 
+helper("j2f_round", """
+elemental function j2f_round(x) result(r)
+   ! Julia round(x): to the nearest integer, ties to even
+   use, intrinsic :: ieee_arithmetic, only: ieee_rint
+   real(dp), intent(in) :: x
+   real(dp) :: r
+   r = ieee_rint(x)
+end function j2f_round
+""")
+
+helper("j2f_quantiles", """
+function j2f_quantiles(x, p) result(q)
+   ! Statistics.quantile at several probabilities
+   real(dp), intent(in) :: x(:), p(:)
+   real(dp) :: q(size(p))
+   integer :: i
+   do i = 1, size(p)
+      q(i) = j2f_quantile(x, p(i))
+   end do
+end function j2f_quantiles
+""", deps=["j2f_quantile"])
+
+helper("j2f_log1p", """
+elemental function j2f_log1p(x) result(r)
+   ! Julia log1p(x) = log(1 + x), accurate for small x
+   real(dp), intent(in) :: x
+   real(dp) :: r, u
+   u = 1.0_dp + x
+   if (u == 1.0_dp) then
+      r = x
+   else
+      r = log(u) * (x / (u - 1.0_dp))
+   end if
+end function j2f_log1p
+""")
+
+helper("j2f_expm1", """
+elemental function j2f_expm1(x) result(r)
+   ! Julia expm1(x) = exp(x) - 1, accurate for small x
+   real(dp), intent(in) :: x
+   real(dp) :: r, u
+   u = exp(x)
+   if (u == 1.0_dp) then
+      r = x
+   else if (u - 1.0_dp == -1.0_dp) then
+      r = -1.0_dp
+   else
+      r = (u - 1.0_dp) * x / log(u)
+   end if
+end function j2f_expm1
+""")
+
+helper("j2f_gcd", """
+elemental function j2f_gcd(a, b) result(r)
+   ! Julia gcd(a, b) (nonnegative)
+   integer, intent(in) :: a, b
+   integer :: r, x, y, t
+   x = abs(a)
+   y = abs(b)
+   do while (y /= 0)
+      t = mod(x, y)
+      x = y
+      y = t
+   end do
+   r = x
+end function j2f_gcd
+""")
+
+helper("j2f_lcm", """
+elemental function j2f_lcm(a, b) result(r)
+   ! Julia lcm(a, b)
+   integer, intent(in) :: a, b
+   integer :: r
+   if (a == 0 .or. b == 0) then
+      r = 0
+   else
+      r = abs(a / j2f_gcd(a, b) * b)
+   end if
+end function j2f_lcm
+""", deps=["j2f_gcd"])
+
+helper("j2f_factorial", """
+elemental function j2f_factorial(n) result(r)
+   ! Julia factorial(n) for an integer n
+   integer, intent(in) :: n
+   integer :: r, i
+   r = 1
+   do i = 2, n
+      r = r * i
+   end do
+end function j2f_factorial
+""")
+
+helper("j2f_binomial", """
+elemental function j2f_binomial(n, k) result(r)
+   ! Julia binomial(n, k)
+   integer, intent(in) :: n, k
+   integer :: r, i, kk
+   if (k < 0 .or. k > n) then
+      r = 0
+      return
+   end if
+   kk = min(k, n - k)
+   r = 1
+   do i = 1, kk
+      r = r * (n - kk + i) / i
+   end do
+end function j2f_binomial
+""")
+
+helper("j2f_nextpow", """
+elemental function j2f_nextpow(a, x) result(r)
+   ! Julia nextpow(a, x): the smallest a^n >= x
+   integer, intent(in) :: a, x
+   integer :: r
+   r = 1
+   do while (r < x)
+      r = r * a
+   end do
+end function j2f_nextpow
+""")
+
+helper("j2f_prevpow", """
+elemental function j2f_prevpow(a, x) result(r)
+   ! Julia prevpow(a, x): the largest a^n <= x
+   integer, intent(in) :: a, x
+   integer :: r
+   r = 1
+   do while (r * a <= x)
+      r = r * a
+   end do
+end function j2f_prevpow
+""")
+
+helper("j2f_median", """
+function j2f_median(x) result(m)
+   ! Statistics.median
+   real(dp), intent(in) :: x(:)
+   real(dp) :: m
+   real(dp) :: y(size(x))
+   integer :: n
+   y = j2f_sort_r(x)
+   n = size(y)
+   if (mod(n, 2) == 1) then
+      m = y((n + 1) / 2)
+   else
+      m = (y(n / 2) + y(n / 2 + 1)) / 2.0_dp
+   end if
+end function j2f_median
+""", deps=["j2f_sort_r"])
+
+helper("j2f_var", """
+pure function j2f_var(x, corrected) result(v)
+   ! Statistics.var (corrected: divide by n - 1)
+   real(dp), intent(in) :: x(:)
+   logical, intent(in) :: corrected
+   real(dp) :: v, m
+   m = sum(x) / size(x)
+   v = sum((x - m)**2)
+   if (corrected) then
+      v = v / (size(x) - 1)
+   else
+      v = v / size(x)
+   end if
+end function j2f_var
+""")
+
+helper("j2f_cov", """
+pure function j2f_cov(x, y, corrected) result(c)
+   ! Statistics.cov of two vectors
+   real(dp), intent(in) :: x(:), y(:)
+   logical, intent(in) :: corrected
+   real(dp) :: c
+   c = sum((x - sum(x) / size(x)) * (y - sum(y) / size(y)))
+   if (corrected) then
+      c = c / (size(x) - 1)
+   else
+      c = c / size(x)
+   end if
+end function j2f_cov
+""")
+
+helper("j2f_covm", """
+pure function j2f_covm(a, corrected) result(c)
+   ! Statistics.cov of a matrix: columns are variables
+   real(dp), intent(in) :: a(:,:)
+   logical, intent(in) :: corrected
+   real(dp) :: c(size(a, 2), size(a, 2))
+   integer :: i, j
+   do j = 1, size(a, 2)
+      do i = 1, size(a, 2)
+         c(i, j) = j2f_cov(a(:, i), a(:, j), corrected)
+      end do
+   end do
+end function j2f_covm
+""", deps=["j2f_cov"])
+
+helper("j2f_cor", """
+pure function j2f_cor(x, y) result(c)
+   ! Statistics.cor of two vectors
+   real(dp), intent(in) :: x(:), y(:)
+   real(dp) :: c, dx(size(x)), dy(size(y))
+   dx = x - sum(x) / size(x)
+   dy = y - sum(y) / size(y)
+   c = sum(dx * dy) / sqrt(sum(dx**2) * sum(dy**2))
+end function j2f_cor
+""")
+
+helper("j2f_corm", """
+pure function j2f_corm(a) result(c)
+   ! Statistics.cor of a matrix: columns are variables
+   real(dp), intent(in) :: a(:,:)
+   real(dp) :: c(size(a, 2), size(a, 2))
+   integer :: i, j
+   do j = 1, size(a, 2)
+      do i = 1, size(a, 2)
+         c(i, j) = j2f_cor(a(:, i), a(:, j))
+      end do
+   end do
+end function j2f_corm
+""", deps=["j2f_cor"])
+
+helper("j2f_quantile", """
+function j2f_quantile(x, p) result(q)
+   ! Statistics.quantile (Julia's default: linear interpolation, type 7)
+   real(dp), intent(in) :: x(:), p
+   real(dp) :: q, h, y(size(x))
+   integer :: lo
+   y = j2f_sort_r(x)
+   h = (size(y) - 1) * p + 1.0_dp
+   lo = max(1, min(size(y), floor(h)))
+   if (lo >= size(y)) then
+      q = y(size(y))
+   else
+      q = y(lo) + (h - lo) * (y(lo + 1) - y(lo))
+   end if
+end function j2f_quantile
+""", deps=["j2f_sort_r"])
+
+helper("j2f_char_len", """
+pure function j2f_char_len(c) result(n)
+   ! bytes in the UTF-8 character whose first byte is c
+   character, intent(in) :: c
+   integer :: n, b
+   b = iachar(c)
+   if (b < 128) then
+      n = 1
+   else if (b >= 240) then
+      n = 4
+   else if (b >= 224) then
+      n = 3
+   else if (b >= 192) then
+      n = 2
+   else
+      n = 1
+   end if
+end function j2f_char_len
+""")
+
+helper("j2f_char_at", """
+function j2f_char_at(s, i) result(c)
+   ! Julia s[i]: the (UTF-8) character starting at byte i
+   character(len=*), intent(in) :: s
+   integer, intent(in) :: i
+   character(len=:), allocatable :: c
+   c = s(i:min(len(s), i + j2f_char_len(s(i:i)) - 1))
+end function j2f_char_at
+""", deps=["j2f_char_len"])
+
+helper("j2f_length", """
+pure function j2f_length(s) result(n)
+   ! Julia length(s): the number of (UTF-8) characters
+   character(len=*), intent(in) :: s
+   integer :: n, i
+   n = 0
+   do i = 1, len(s)
+      if (iand(iachar(s(i:i)), 192) /= 128) n = n + 1
+   end do
+end function j2f_length
+""")
+
+helper("j2f_lastindex", """
+pure function j2f_lastindex(s) result(i)
+   ! Julia lastindex(s): the byte index of the last character
+   character(len=*), intent(in) :: s
+   integer :: i
+   i = len(s)
+   do while (i > 1)
+      if (iand(iachar(s(i:i)), 192) /= 128) exit
+      i = i - 1
+   end do
+end function j2f_lastindex
+""")
+
+helper("j2f_nextind", """
+pure function j2f_nextind(s, i) result(j)
+   ! Julia nextind(s, i): the byte index of the next character
+   character(len=*), intent(in) :: s
+   integer, intent(in) :: i
+   integer :: j
+   j = i + 1
+   do while (j <= len(s))
+      if (iand(iachar(s(j:j)), 192) /= 128) exit
+      j = j + 1
+   end do
+end function j2f_nextind
+""")
+
+helper("j2f_prevind", """
+pure function j2f_prevind(s, i) result(j)
+   ! Julia prevind(s, i): the byte index of the previous character
+   character(len=*), intent(in) :: s
+   integer, intent(in) :: i
+   integer :: j
+   j = i - 1
+   do while (j > 1)
+      if (iand(iachar(s(j:j)), 192) /= 128) exit
+      j = j - 1
+   end do
+end function j2f_prevind
+""")
+
+helper("j2f_codepoint", """
+pure function j2f_codepoint(c) result(k)
+   ! Julia Int(c): the Unicode code point of a (UTF-8) character
+   character(len=*), intent(in) :: c
+   integer :: k, i, n, b
+   b = iachar(c(1:1))
+   if (b < 128) then
+      k = b
+      return
+   else if (b >= 240) then
+      n = 4
+      k = iand(b, 7)
+   else if (b >= 224) then
+      n = 3
+      k = iand(b, 15)
+   else
+      n = 2
+      k = iand(b, 31)
+   end if
+   do i = 2, min(n, len(c))
+      k = k * 64 + iand(iachar(c(i:i)), 63)
+   end do
+end function j2f_codepoint
+""")
+
+helper("j2f_char_of", """
+pure function j2f_char_of(k) result(c)
+   ! Julia Char(k): the UTF-8 encoding of code point k
+   integer, intent(in) :: k
+   character(len=:), allocatable :: c
+   if (k < 128) then
+      c = achar(k)
+   else if (k < 2048) then
+      c = achar(192 + k / 64) // achar(128 + iand(k, 63))
+   else if (k < 65536) then
+      c = achar(224 + k / 4096) // achar(128 + iand(k / 64, 63)) // achar(128 + iand(k, 63))
+   else
+      c = achar(240 + k / 262144) // achar(128 + iand(k / 4096, 63)) // achar(128 + iand(k / 64, 63)) &
+         // achar(128 + iand(k, 63))
+   end if
+end function j2f_char_of
+""")
+
+helper("j2f_is_space", """
+elemental function j2f_is_space(c) result(r)
+   ! Julia isspace for an ASCII character
+   character, intent(in) :: c
+   logical :: r
+   r = c == " " .or. (iachar(c) >= 9 .and. iachar(c) <= 13)
+end function j2f_is_space
+""")
+
+helper("j2f_strip", """
+function j2f_strip(s) result(t)
+   ! Julia strip(s): without leading and trailing white space
+   character(len=*), intent(in) :: s
+   character(len=:), allocatable :: t
+   integer :: i, j
+   i = 1
+   j = len(s)
+   do while (i <= j)
+      if (.not. j2f_is_space(s(i:i))) exit
+      i = i + 1
+   end do
+   do while (j >= i)
+      if (.not. j2f_is_space(s(j:j))) exit
+      j = j - 1
+   end do
+   t = s(i:j)
+end function j2f_strip
+""", deps=["j2f_is_space"])
+
+helper("j2f_lstrip", """
+function j2f_lstrip(s) result(t)
+   ! Julia lstrip(s)
+   character(len=*), intent(in) :: s
+   character(len=:), allocatable :: t
+   integer :: i
+   i = 1
+   do while (i <= len(s))
+      if (.not. j2f_is_space(s(i:i))) exit
+      i = i + 1
+   end do
+   t = s(i:)
+end function j2f_lstrip
+""", deps=["j2f_is_space"])
+
+helper("j2f_rstrip", """
+function j2f_rstrip(s) result(t)
+   ! Julia rstrip(s)
+   character(len=*), intent(in) :: s
+   character(len=:), allocatable :: t
+   integer :: j
+   j = len(s)
+   do while (j >= 1)
+      if (.not. j2f_is_space(s(j:j))) exit
+      j = j - 1
+   end do
+   t = s(1:j)
+end function j2f_rstrip
+""", deps=["j2f_is_space"])
+
+helper("j2f_chomp", """
+function j2f_chomp(s) result(t)
+   ! Julia chomp(s): without one trailing newline
+   character(len=*), intent(in) :: s
+   character(len=:), allocatable :: t
+   t = s
+   if (len(t) > 0) then
+      if (t(len(t):len(t)) == achar(10)) t = t(1:len(t)-1)
+   end if
+   if (len(t) > 0) then
+      if (t(len(t):len(t)) == achar(13)) t = t(1:len(t)-1)
+   end if
+end function j2f_chomp
+""")
+
+helper("j2f_upper", """
+function j2f_upper(s) result(t)
+   ! Julia uppercase(s) (ASCII letters)
+   character(len=*), intent(in) :: s
+   character(len=:), allocatable :: t
+   integer :: i, k
+   t = s
+   do i = 1, len(t)
+      k = iachar(t(i:i))
+      if (k >= 97 .and. k <= 122) t(i:i) = achar(k - 32)
+   end do
+end function j2f_upper
+""")
+
+helper("j2f_lower", """
+function j2f_lower(s) result(t)
+   ! Julia lowercase(s) (ASCII letters)
+   character(len=*), intent(in) :: s
+   character(len=:), allocatable :: t
+   integer :: i, k
+   t = s
+   do i = 1, len(t)
+      k = iachar(t(i:i))
+      if (k >= 65 .and. k <= 90) t(i:i) = achar(k + 32)
+   end do
+end function j2f_lower
+""")
+
+helper("j2f_startswith", """
+pure function j2f_startswith(s, p) result(r)
+   ! Julia startswith(s, p)
+   character(len=*), intent(in) :: s, p
+   logical :: r
+   r = .false.
+   if (len(p) <= len(s)) r = s(1:len(p)) == p
+end function j2f_startswith
+""")
+
+helper("j2f_endswith", """
+pure function j2f_endswith(s, p) result(r)
+   ! Julia endswith(s, p)
+   character(len=*), intent(in) :: s, p
+   logical :: r
+   r = .false.
+   if (len(p) <= len(s)) r = s(len(s)-len(p)+1:) == p
+end function j2f_endswith
+""")
+
+helper("j2f_replace", """
+function j2f_replace(s, a, b) result(t)
+   ! Julia replace(s, a => b): every occurrence of a
+   character(len=*), intent(in) :: s, a, b
+   character(len=:), allocatable :: t
+   integer :: i, k
+   t = ""
+   i = 1
+   if (len(a) == 0) then
+      t = s
+      return
+   end if
+   do
+      k = index(s(i:), a)
+      if (k == 0) exit
+      t = t // s(i:i+k-2) // b
+      i = i + k - 1 + len(a)
+   end do
+   t = t // s(i:)
+end function j2f_replace
+""")
+
+helper("j2f_split", """
+function j2f_split(s, delim) result(parts)
+   ! Julia split(s[, delim]): without delim, on runs of white space
+   character(len=*), intent(in) :: s
+   character(len=*), intent(in), optional :: delim
+   type(j2f_string), allocatable :: parts(:)
+   integer :: i, j, k
+   allocate(parts(0))
+   if (present(delim)) then
+      i = 1
+      do
+         k = index(s(i:), delim)
+         if (k == 0) exit
+         parts = [parts, j2f_string(s(i:i+k-2))]
+         i = i + k - 1 + len(delim)
+      end do
+      parts = [parts, j2f_string(s(i:))]
+   else
+      i = 1
+      do
+         do while (i <= len(s))
+            if (.not. j2f_is_space(s(i:i))) exit
+            i = i + 1
+         end do
+         if (i > len(s)) exit
+         j = i
+         do while (j <= len(s))
+            if (j2f_is_space(s(j:j))) exit
+            j = j + 1
+         end do
+         parts = [parts, j2f_string(s(i:j-1))]
+         i = j
+      end do
+   end if
+end function j2f_split
+""", deps=["j2f_string", "j2f_is_space"])
+
+helper("j2f_join", """
+function j2f_join(parts, sep) result(t)
+   ! Julia join(parts, sep)
+   type(j2f_string), intent(in) :: parts(:)
+   character(len=*), intent(in) :: sep
+   character(len=:), allocatable :: t
+   integer :: i
+   t = ""
+   do i = 1, size(parts)
+      if (i > 1) t = t // sep
+      t = t // parts(i)%s
+   end do
+end function j2f_join
+""", deps=["j2f_string"])
+
+helper("j2f_join_i", """
+function j2f_join_i(a, sep) result(t)
+   ! Julia join(v, sep) for integers
+   integer, intent(in) :: a(:)
+   character(len=*), intent(in) :: sep
+   character(len=:), allocatable :: t
+   character(len=32) :: buf
+   integer :: i
+   t = ""
+   do i = 1, size(a)
+      if (i > 1) t = t // sep
+      write(buf, "(i0)") a(i)
+      t = t // trim(buf)
+   end do
+end function j2f_join_i
+""")
+
+helper("j2f_join_r", """
+function j2f_join_r(a, sep) result(t)
+   ! Julia join(v, sep) for floats
+   real(dp), intent(in) :: a(:)
+   character(len=*), intent(in) :: sep
+   character(len=:), allocatable :: t
+   integer :: i
+   t = ""
+   do i = 1, size(a)
+      if (i > 1) t = t // sep
+      t = t // j2f_str_r(a(i))
+   end do
+end function j2f_join_r
+""", deps=["j2f_str_r"])
+
+helper("j2f_parse_i", """
+function j2f_parse_i(s, base) result(k)
+   ! Julia parse(Int, s; base)
+   character(len=*), intent(in) :: s
+   integer, intent(in) :: base
+   integer :: k, i, d, sgn, ios
+   character(len=:), allocatable :: t
+   t = trim(adjustl(s))
+   if (base == 10) then
+      read(t, *, iostat=ios) k
+      if (ios /= 0) error stop "parse: invalid integer"
+      return
+   end if
+   k = 0
+   sgn = 1
+   i = 1
+   if (t(1:1) == "-") then
+      sgn = -1
+      i = 2
+   end if
+   do i = i, len(t)
+      d = index("0123456789abcdefghijklmnopqrstuvwxyz", t(i:i)) - 1
+      if (d < 0) d = index("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ", t(i:i)) - 1
+      if (d < 0 .or. d >= base) error stop "parse: invalid digit"
+      k = k * base + d
+   end do
+   k = sgn * k
+end function j2f_parse_i
+""")
+
+helper("j2f_parse_r", """
+function j2f_parse_r(s) result(x)
+   ! Julia parse(Float64, s)
+   character(len=*), intent(in) :: s
+   real(dp) :: x
+   integer :: ios
+   read(s, *, iostat=ios) x
+   if (ios /= 0) error stop "parse: invalid number"
+end function j2f_parse_r
+""")
+
+helper("j2f_can_parse_i", """
+function j2f_can_parse_i(s) result(ok)
+   ! whether Julia tryparse(Int, s) gives a number
+   character(len=*), intent(in) :: s
+   logical :: ok
+   integer :: k, ios, i
+   character(len=:), allocatable :: t
+   t = trim(adjustl(s))
+   ok = len(t) > 0
+   do i = 1, len(t)
+      if (index("0123456789", t(i:i)) == 0 .and. .not. (i == 1 .and. index("+-", t(i:i)) > 0)) ok = .false.
+   end do
+   if (ok) then
+      read(t, *, iostat=ios) k
+      ok = ios == 0
+   end if
+end function j2f_can_parse_i
+""")
+
+helper("j2f_can_parse_r", """
+function j2f_can_parse_r(s) result(ok)
+   ! whether Julia tryparse(Float64, s) gives a number
+   character(len=*), intent(in) :: s
+   logical :: ok
+   real(dp) :: x
+   integer :: ios
+   ok = len_trim(s) > 0 .and. verify(trim(adjustl(s)), "0123456789+-.eE") == 0
+   if (ok) then
+      read(s, *, iostat=ios) x
+      ok = ios == 0
+   end if
+end function j2f_can_parse_r
+""")
+
+helper("j2f_parse_iv", """
+function j2f_parse_iv(a) result(k)
+   ! Julia parse.(Int, strings)
+   type(j2f_string), intent(in) :: a(:)
+   integer :: k(size(a))
+   integer :: i
+   do i = 1, size(a)
+      k(i) = j2f_parse_i(a(i)%s, 10)
+   end do
+end function j2f_parse_iv
+""", deps=["j2f_string", "j2f_parse_i"])
+
+helper("j2f_parse_rv", """
+function j2f_parse_rv(a) result(x)
+   ! Julia parse.(Float64, strings)
+   type(j2f_string), intent(in) :: a(:)
+   real(dp) :: x(size(a))
+   integer :: i
+   do i = 1, size(a)
+      x(i) = j2f_parse_r(a(i)%s)
+   end do
+end function j2f_parse_rv
+""", deps=["j2f_string", "j2f_parse_r"])
+
+helper("j2f_readline", """
+function j2f_readline() result(s)
+   ! Julia readline(): the next line of standard input, without the newline
+   character(len=:), allocatable :: s
+   character(len=256) :: buf
+   integer :: ios, n
+   s = ""
+   do
+      read(*, "(a)", advance="no", iostat=ios, size=n) buf
+      s = s // buf(1:n)
+      if (ios /= 0) exit
+   end do
+end function j2f_readline
+""")
+
+helper("j2f_args", """
+function j2f_args() result(a)
+   ! Julia ARGS: the command-line arguments
+   type(j2f_string), allocatable :: a(:)
+   integer :: i, n
+   character(len=:), allocatable :: buf
+   allocate(a(command_argument_count()))
+   do i = 1, size(a)
+      call get_command_argument(i, length=n)
+      allocate(character(len=n) :: buf)
+      call get_command_argument(i, buf)
+      a(i)%s = buf
+      deallocate(buf)
+   end do
+end function j2f_args
+""", deps=["j2f_string"])
+
 helper("j2f_equal_i", """
 pure function j2f_equal_i(a, b) result(r)
    ! Julia a == b for integer vectors (same length and elements)
@@ -1092,7 +1943,7 @@ def closure(names):
         if h in out:
             continue
         out.add(h)
-        todo.extend(d for d in DEPS.get(h, []) if d != "sparse")
+        todo.extend(d for d in DEPS.get(h, []) if d not in ("sparse", "j2f_string"))
     return out
 
 
