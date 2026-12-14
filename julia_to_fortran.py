@@ -746,6 +746,15 @@ class Ctx:
     def var(self, jname, ty=None, role="local"):
         inferred = getattr(self.proc, "inferred_locals", {}).get(jname) if self.proc else None
         v = self.vars.get(jname)
+        if v is None and role == "local" and self.proc is not None and self.parent is None and (
+                jname in getattr(self.proc, "globals", ()) or
+                (self.proc.jname == "main" and jname in getattr(self.tr, "module_vars", ()))):
+            # a Julia global: the module variable
+            mt = getattr(self.tr, "main_tys", {})
+            v = Var(jname, self.fname_for(jname), unify(mt.get(jname, UNK), ty) if ty
+                    else mt.get(jname, UNK), "global")
+            self.vars[jname] = v
+            return v
         if v is None and self.parent is not None and role == "local":
             hv = self.parent.lookup(jname)
             if hv is not None:
@@ -1627,7 +1636,40 @@ class Translator:
                                          self.items[k][2], self.items[k][3])
                         break
 
+    def find_globals(self):
+        """Script variables that functions use: Julia globals, declared in the
+        module (a function reads them, or assigns them after 'global x')."""
+        script_assigned = set()
+        for _, _, st in self.script:
+            for x in walk(st):
+                if is_expr(x, "=", "+=", "-=", "*=", "/=") and is_sym(A(x)[0]):
+                    script_assigned.add(A(x)[0]["s"])
+                if is_expr(x, "tuple") and False:
+                    pass
+            if is_expr(st, "=") and is_expr(A(st)[0], "tuple"):
+                script_assigned.update(t["s"] for t in A(A(st)[0]) if is_sym(t))
+        self.module_vars = set()
+        for ms in self.procs.values():
+            for m in ms:
+                if m.body is None:
+                    continue
+                declared = {a["s"] for x in walk(m.body) if is_expr(x, "global")
+                            for a in [A(x)[0] if is_expr(A(x)[0], "+=", "-=", "*=", "/=", "=") else None,
+                                      A(x)[0]] if a is not None and is_sym(a)}
+                declared |= {A(A(x)[0])[0]["s"] for x in walk(m.body) if is_expr(x, "global")
+                             and is_expr(A(x)[0], "=", "+=", "-=", "*=", "/=") and is_sym(A(A(x)[0])[0])}
+                assigned = {A(x)[0]["s"] for x in walk(m.body)
+                            if is_expr(x, "=", "+=", "-=", "*=", "/=") and is_sym(A(x)[0])}
+                params = {q.jname for q in m.params}
+                used = {x["s"] for x in walk(m.body) if is_sym(x)}
+                g = ((used & script_assigned) - assigned - params - set(self.procs) - set(self.consts)) | \
+                    (declared & script_assigned)
+                g = {n for n in g if n not in self.structs and n not in self.abstracts}
+                m.globals = g
+                self.module_vars |= g
+
     def setup(self):
+        self.find_globals()
         self.drop_diagonal_duplicates()
         self.find_sole_implementations()
         self.find_delegations()
@@ -2654,7 +2696,7 @@ class Translator:
         p.sig = (list(dummies), sig, result_line)
         for jn in ctx.order:
             v = ctx.vars[jn]
-            if v.role in ("param", "result", "out", "assoc"):
+            if v.role in ("param", "result", "out", "assoc", "global"):
                 continue
             t = v.ty
             if not t.known:
@@ -2734,7 +2776,7 @@ class Translator:
         for jn in ctx.order:
             v = ctx.vars[jn]
             t = v.ty
-            if t.base == "type" or v.role == "assoc":
+            if t.base == "type" or v.role in ("assoc", "global"):
                 continue
             if not t.known:
                 out.append(f"   ! j2f: type of {jn.lstrip('#')} not inferred, assumed real(dp)")
@@ -2909,12 +2951,10 @@ class Translator:
                 if is_expr(a, "::"):
                     t = self.type_of_typenode(A(a)[1], ctx.proc.where if ctx.proc else {})
                     ctx.var(A(a)[0]["s"], t)
-                elif is_expr(a, "="):
+                elif is_expr(a, "=", "+=", "-=", "*=", "/=", "^="):
                     self.stmt(ctx, a)
                 elif is_sym(a):
                     ctx.var(a["s"])
-                if h == "global":
-                    ctx.todo("global variable " + jstr(a))
         elif h == "&&" or h == "||":
             c = self.short_circuit(ctx, A(s)[0])
             if h == "||":
@@ -2929,7 +2969,7 @@ class Translator:
         elif h == "call":
             self.call_stmt(ctx, s)
         elif h == "let":
-            self.block(ctx, A(s)[1])
+            self.stmt_list(ctx, let_statements(ctx, s), None)
         elif h == "::":
             t = self.type_of_typenode(A(s)[1], ctx.proc.where if ctx.proc else {})
             if is_sym(A(s)[0]):
@@ -2963,6 +3003,37 @@ class Translator:
         finally_blk = a[3] if len(a) > 3 else False
         has_catch = catch_blk is not False and real_stmts(catch_blk) if is_expr(catch_blk, "block") \
             else catch_blk not in (False, None)
+        raises = any(call_name(x) in ("error", "throw") for x in walk(body))
+        if has_catch and raises:
+            # error()/throw() written in the try block itself: leave the block
+            # with exit and run the catch block (errors raised in procedures it
+            # calls still stop the program)
+            k = getattr(ctx, "n_try", 0) + 1
+            ctx.n_try = k
+            label = f"try{k}"
+            flag = ctx.tmp(LOG, "caught")
+            kind = ctx.tmp(STR, "errtype")
+            msg = ctx.tmp(STR, "errmsg")
+            ctx.emit(f"{flag.fname} = .false.")
+            ctx.emit(f"{label}: block")
+            ctx.ind += 1
+            ctx.try_stack = getattr(ctx, "try_stack", []) + [(label, flag, kind, msg)]
+            self.block(ctx, body)
+            ctx.try_stack = ctx.try_stack[:-1]
+            ctx.ind -= 1
+            ctx.emit(f"end block {label}")
+            ctx.emit(f"if ({flag.fname}) then")
+            ctx.ind += 1
+            if is_sym(catch_var):
+                v = ctx.var(catch_var["s"], STR)
+                v.exc_kind = kind.fname
+                ctx.emit(f"{v.fname} = {msg.fname}")
+            self.block(ctx, catch_blk)
+            ctx.ind -= 1
+            ctx.emit("end if")
+            if finally_blk not in (False, None):
+                self.block(ctx, finally_blk)
+            return
         if has_catch:
             ctx.todo("try/catch: Fortran has no exceptions, so an error in the try block "
                      "stops the program; the catch block below never runs. Return an error "
@@ -3332,6 +3403,20 @@ class Translator:
             return self.expr(ctx, {"h": ".", "a": [n, {"q": {"s": st.iter_field}}]})
         return e
 
+    def is_var_code(self, ctx, code):
+        """Whether code starts with a variable (of this procedure or a host),
+        not a function reference."""
+        mt = re.match(r"(\w+)", code)
+        if not mt:
+            return False
+        root = mt.group(1).lower()
+        c = ctx
+        while c is not None:
+            if any(v.fname.lower() == root for v in c.vars.values()):
+                return True
+            c = c.parent
+        return False
+
     def bind_element(self, ctx, jname, arr, idx, pre, closers):
         """Make loop variable jname refer to element idx of array arr. Elements
         of derived types are bound with associate, so that changes made
@@ -3340,6 +3425,15 @@ class Translator:
         if arr.ty.dname == "j2f_string":
             xv = ctx.var(jname, STR)
             pre.append(f"{xv.fname} = {arr.code}({idx})%s")
+            return
+        if (arr.ty.dname or "").startswith("j2f_vec_"):
+            eb = {"i": "integer", "r": "real", "l": "logical"}[arr.ty.dname[-1]]
+            v = ctx.var(jname, Ty(eb, 1), role="assoc")
+            v.role = "assoc"
+            v.ty = Ty(eb, 1)
+            ctx.emit(f"associate ({v.fname} => {arr.code}({idx})%v)")
+            ctx.ind += 1
+            closers.append("end associate")
             return
         if arr.ty.base == "derived":
             sel = f"{arr.code}({idx})" + ("%x" if arr.ty.poly else "")
@@ -3356,6 +3450,20 @@ class Translator:
         """Open do loops (and associate blocks) for 'var in it'; return the
         statements that close them, innermost last."""
         closers = []
+        if is_expr(var, "tuple") and len(A(var)) == 2 and all(is_sym(v) for v in A(var)):
+            itn = A(it)[1] if call_name(it) == "pairs" and len(A(it)) == 2 else it
+            d = self.expr(ctx, itn)
+            kv = self.dict_kv(d.ty)
+            if kv:
+                # for (k, v) in d: its keys and values in insertion order
+                iv = ctx.tmp(INT, "i")
+                ctx.emit(f"do {iv.fname} = 1, size({d.code}%keys)")
+                ctx.ind += 1
+                closers.append("end do")
+                for jn, comp, base in ((A(var)[0]["s"], "keys", kv[0]), (A(var)[1]["s"], "vals", kv[1])):
+                    xv = ctx.var(jn, Ty(base))
+                    pre.append(f"{xv.fname} = {d.code}%{comp}({iv.fname})" + ("%s" if base == "character" else ""))
+                return closers
         if is_expr(var, "tuple") and call_name(it) == "enumerate" and len(A(var)) == 2 \
                 and all(is_sym(v) for v in A(var)):
             k, x = A(var)
@@ -3397,7 +3505,7 @@ class Translator:
                 tv = ctx.tmp(arr.ty.r(1), "elems")
                 ctx.emit(f"{tv.fname} = reshape({arr.code}, [size({arr.code})])")
                 arr = E(tv.fname, arr.ty.r(1))
-            elif not is_simple_designator(arr.code) and arr.ty.known:
+            elif (not is_simple_designator(arr.code) or not self.is_var_code(ctx, arr.code)) and arr.ty.known:
                 tv = ctx.tmp(arr.ty, "elems")
                 ctx.emit(f"{tv.fname} = {arr.code}")
                 arr = E(tv.fname, arr.ty)
@@ -3454,6 +3562,24 @@ class Translator:
         return None
 
     def assign(self, ctx, lhs, rhs, broadcast=False):
+        if self.tuple_var_assign(ctx, lhs, rhs):
+            return
+        if is_expr(lhs, "tuple") and is_sym(rhs) and self.tuple_parts(ctx, rhs["s"]) is not None:
+            # a, b, c = t for a tuple held as separate variables
+            parts = self.tuple_parts(ctx, rhs["s"])
+            for t, (_, v) in zip(A(lhs), parts):
+                if not is_sym(t, "_"):
+                    tv = self.lhs(ctx, t, v.ty)
+                    ctx.emit(f"{tv.code} = {convert_to(E(v.fname, v.ty), tv.ty).code}")
+            return
+        if is_expr(lhs, "ref") and len(A(lhs)) == 2:
+            d = self.expr(ctx, A(lhs)[0])
+            kv = self.dict_kv(d.ty)
+            if kv:
+                k, v = self.expr(ctx, A(lhs)[1]), self.expr(ctx, rhs)
+                self.helpers.add(f"{d.ty.dname}_set")
+                ctx.emit(f"call {d.ty.dname}_set({d.code}, {k.code}, {convert_to(v, Ty(kv[1])).code})")
+                return
         if is_expr(lhs, "ref") and self.masked_assign(ctx, lhs, rhs):
             return
         if is_expr(lhs, "tuple"):
@@ -3957,6 +4083,21 @@ class Translator:
         if name in ("println", "print"):
             self.print_stmt(ctx, pos, newline=(name == "println"))
             return
+        if name in ("error", "throw") and getattr(ctx, "try_stack", None):
+            label, flag, kind, msg = ctx.try_stack[-1]
+            if name == "error":
+                ename = "ErrorException"
+                text = self.f_string(ctx, pos, []) if pos else E('""', STR)
+            else:
+                exc = pos[0] if pos else None
+                ename = call_name(exc) or (jstr(exc) if exc is not None else "ErrorException")
+                msgs = [a for a in A(exc)[1:] if is_str(a)] if is_expr(exc, "call") else []
+                text = E(fstring(msgs[0] if msgs else ename), STR)
+            ctx.emit(f"{flag.fname} = .true.")
+            ctx.emit(f"{kind.fname} = {fstring(ename)}")
+            ctx.emit(f"{msg.fname} = {text.code}")
+            ctx.emit(f"exit {label}")
+            return
         if name in ("error", "throw"):
             if name == "error" and len(pos) == 1 and is_str(pos[0]):
                 ctx.emit(f"error stop {fstring(pos[0])}")
@@ -3986,6 +4127,23 @@ class Translator:
                 ab.push_used = True
             for x in pos[1:]:
                 ctx.emit(f"call {box_name(a.ty.dname)}_push({a.code}, {self.expr(ctx, x).code})")
+            return
+        if name == "delete!" and len(pos) == 2:
+            d = self.expr(ctx, pos[0])
+            if self.dict_kv(d.ty):
+                k = self.expr(ctx, pos[1])
+                self.helpers.add(f"{d.ty.dname}_delete")
+                ctx.emit(f"call {d.ty.dname}_delete({d.code}, {k.code})")
+                return
+            if d.ty.dname == "set":
+                x = self.expr(ctx, pos[1])
+                ctx.emit(f"{d.code} = pack({d.code}, {d.code} /= {x.code})")
+                return
+        if name == "push!" and len(pos) >= 2 and self.expr(ctx, pos[0]).ty.dname == "set":
+            a = self.expr(ctx, pos[0])
+            for x in pos[1:]:
+                xe = convert_to(self.expr(ctx, x), a.ty.elem())
+                ctx.emit(f"if (.not. any({a.code} == {xe.code})) {a.code} = [{a.code}, {xe.code}]")
             return
         if name == "push!" and len(pos) >= 2:
             a = self.expr(ctx, pos[0])
@@ -4481,6 +4639,13 @@ class Translator:
             return self.matrix_lit(ctx, n)
         if h in ("comprehension", "generator", "flatten"):
             return self.comprehension(ctx, n)
+        if h in ("let", "block") and not getattr(ctx, "no_hoist", 0):
+            # the value of the last expression, after the statements before it
+            stmts = let_statements(ctx, n) if h == "let" else A(n)
+            real = [x for x in stmts if not is_line(x)]
+            if real:
+                self.stmt_list(ctx, stmts[:len(stmts) - stmts[::-1].index(real[-1]) - 1], None)
+                return self.expr(ctx, real[-1])
         if h in ("&&", "||") and needs_short_circuit(n) and not getattr(ctx, "no_hoist", 0):
             # isa(x, T) && x.f: evaluate into a temporary with select type
             return E(self.short_circuit(ctx, n), LOG)
@@ -4612,6 +4777,9 @@ class Translator:
         if s == "nothing":
             ctx.todo("nothing used as a value")
             return E("nothing", NONE)
+        if s in getattr(ctx.proc, "globals", ()) if ctx.proc is not None else False:
+            v = ctx.var(s)
+            return E(v.fname, v.ty)
         if s in self.consts:
             c = self.consts[s]
             return E(c[0], getattr(self, "const_tys", {}).get(s, UNK))
@@ -4628,8 +4796,48 @@ class Translator:
         v = ctx.var(s)
         return E(v.fname, v.ty)
 
+    def tuple_parts(self, ctx, name):
+        c = ctx
+        while c is not None:
+            tv = getattr(c, "tuple_vars", {}).get(name)
+            if tv is not None:
+                return tv
+            if name in c.vars:
+                return None
+            c = c.parent
+        return None
+
+    def tuple_var_assign(self, ctx, lhs, rhs):
+        """t = (3, 4.5, "abc") or p = (x = 2.0, y = 3.0), assigned once, with
+        components of different types (or names): one variable per
+        component."""
+        if not (is_sym(lhs) and is_expr(rhs, "tuple") and A(rhs)) or ctx.proc is None \
+                or ctx.proc.body is None or assignment_count(ctx.proc.body, lhs["s"]) != 1:
+            return False
+        items = A(rhs)
+        named = all(is_expr(x, "=") and is_sym(A(x)[0]) for x in items)
+        vals = [A(x)[1] for x in items] if named else items
+        es = [self.expr(ctx, v) for v in vals]
+        if not named and len({(e.ty.base, e.ty.rank) for e in es}) <= 1:
+            return False    # same types: an array, as before
+        parts = []
+        for k, (x, e) in enumerate(zip(items, es), 1):
+            fname = A(x)[0]["s"] if named else None
+            v = ctx.var(f"{lhs['s']}_{fname or k}", e.ty)
+            ctx.emit(f"{v.fname} = {convert_to(e, v.ty).code}")
+            parts.append((fname, v))
+        ctx.tuple_vars = getattr(ctx, "tuple_vars", {})
+        ctx.tuple_vars[lhs["s"]] = parts
+        return True
+
     def field(self, ctx, n):
         f = A(n)[1]["q"]["s"]
+        if is_sym(A(n)[0]):
+            parts = self.tuple_parts(ctx, A(n)[0]["s"])
+            if parts is not None:
+                v = next((v for fn, v in parts if fn == f), None)
+                if v is not None:
+                    return E(v.fname, v.ty)
         if call_name(A(n)[0]) == "cholesky" and f in ("L", "U"):
             a = self.expr(ctx, A(A(n)[0])[1])
             self.helpers.add("j2f_cholesky")
@@ -4695,6 +4903,18 @@ class Translator:
 
     def index(self, ctx, n):
         a = A(n)
+        if len(a) == 2 and is_sym(a[0]) and is_int(a[1]):
+            parts = self.tuple_parts(ctx, a[0]["s"])
+            if parts is not None and 1 <= int(a[1]["i"]) <= len(parts):
+                v = parts[int(a[1]["i"]) - 1][1]
+                return E(v.fname, v.ty)
+        if len(a) == 2:
+            d = self.expr(ctx, a[0])
+            kv = self.dict_kv(d.ty)
+            if kv:
+                k = self.expr(ctx, a[1])
+                return self.helper_call(f"{d.ty.dname}_get", f"{d.ty.dname}_get({d.code}, {k.code})",
+                                        Ty(kv[1]))
         if is_sym(a[0]) and a[0]["s"] in self.dict_consts and len(a) == 2 \
                 and ctx.lookup(a[0]["s"]) is None:
             r = self.dict_lookup(ctx, a[0]["s"], a[1])
@@ -4780,6 +5000,9 @@ class Translator:
         ty = base.ty.elem().r(res_rank) if base.ty.known else UNK.r(res_rank)
         if base.ty.dname == "j2f_string" and base.ty.rank == 1 and res_rank == 0:
             return E(f"{base.code}({out[0]})%s", STR)
+        if (base.ty.dname or "").startswith("j2f_vec_") and base.ty.rank == 1 and res_rank == 0:
+            eb = {"i": "integer", "r": "real", "l": "logical"}[base.ty.dname[-1]]
+            return E(f"{base.code}({out[0]})%v", Ty(eb, 1))
         if base.ty.base == "character":
             ty = STR
             if len(out) == 1 and ":" not in out[0]:
@@ -4804,6 +5027,10 @@ class Translator:
         if t.base == "character" and all(e.ty.rank == 0 for e in es):
             self.uses_strings = True
             return E(wrap_list([f"j2f_string({e.code})" for e in es]), STRV)
+        if all(e.ty.rank == 1 and e.ty.base in ("integer", "real", "logical") for e in es):
+            # [[1, 2], [3, 4, 5]]: a ragged vector of vectors
+            vt = self.vec_type(t.base)
+            return E(wrap_list([f"{vt.dname}({convert_to(e, t.r(1)).code})" for e in es]), vt)
         codes = [convert_to(e, t).code for e in es]
         rank = 1
         if all(e.ty.rank == 1 for e in es):
@@ -4943,10 +5170,19 @@ class Translator:
             if not is_simple_designator(arr.code):
                 ctx.todo("comprehension over an expression")
             # x in arr  ->  arr(i) for i = 1, size(arr): substitute after generating
+            dn = arr.ty.dname or ""
+            sfx, ety = "", arr.ty.elem()
+            if dn.startswith("j2f_vec_"):
+                sfx, ety = "%v", Ty({"i": "integer", "r": "real", "l": "logical"}[dn[-1]], 1)
+            elif dn == "j2f_string":
+                sfx, ety = "%s", STR
+            elif arr.ty.poly:
+                sfx = "%x"
+            v.ty = ety
             e = self.expr(ctx, body)
-            v.ty = arr.ty.elem()
+            v.ty = ety
             e = self.expr(ctx, body)
-            code = re.sub(rf"\b{re.escape(v.fname)}\b", f"{arr.code}({iv.fname})", e.code)
+            code = re.sub(rf"\b{re.escape(v.fname)}\b", f"{arr.code}({iv.fname}){sfx}", e.code)
             if filt is not None:
                 fe = self.expr(ctx, filt)
                 fcode = re.sub(rf"\b{re.escape(v.fname)}\b", f"{arr.code}({iv.fname})", fe.code)
@@ -4991,6 +5227,23 @@ class Translator:
             # (*).(a, b), as @. writes it: an elementwise operator
             return self.operator(ctx, name, targs, dotted=True)
         call = {"h": "call", "a": [f] + targs}
+        if name in self.procs and len(targs) == 1 and not getattr(ctx, "no_hoist", 0):
+            x = self.expr(ctx, targs[0])
+            if x.ty.base == "derived" and x.ty.rank == 1:
+                if not (is_simple_designator(x.code) and self.is_var_code(ctx, x.code)):
+                    tv = ctx.tmp(x.ty, "arr")
+                    ctx.emit(f"{tv.fname} = {x.code}")
+                    x = E(tv.fname, x.ty)
+                iv = ctx.tmp(INT, "i")
+                ctx.vars["#bcarr"] = Var("#bcarr", x.code, x.ty, "local")
+                ctx.no_hoist = getattr(ctx, "no_hoist", 0) + 1
+                try:
+                    e = self.call(ctx, {"h": "call", "a": [f, {"h": "ref", "a": [{"s": "#bcarr"},
+                                                                                 {"s": iv.jname}]}]})
+                finally:
+                    ctx.no_hoist -= 1
+                    del ctx.vars["#bcarr"]
+                return E(f"[({e.code}, {iv.fname} = 1, size({x.code}))]", e.ty.r(1))
         if name in self.procs:
             for m in self.procs[name]:
                 if m.kind == "function" and all(p.ty is None or p.ty.rank == 0 for p in m.params):
@@ -5004,6 +5257,17 @@ class Translator:
         r = self.type_dict_ctor(ctx, n)
         if r is not None:
             return self.call(ctx, r)
+        if (is_sym(fn, "Dict") or (is_expr(fn, "curly") and is_sym(A(fn)[0], "Dict"))) \
+                and ctx.lookup("Dict") is None:
+            r = self.dict_from(ctx, n)
+            if r is not None:
+                return r
+        if (is_sym(fn, "Set") or (is_expr(fn, "curly") and is_sym(A(fn)[0], "Set"))) and len(A(n)) == 1:
+            # Set{T}(): empty
+            where = ctx.proc.where if ctx.proc else {}
+            t = self.type_of_typenode(A(fn)[1], where) if is_expr(fn, "curly") else INT
+            t = t or INT
+            return E(f"[{t.decl()} ::]", Ty(t.base, 1, "set"))
         if is_sym(fn) and len(A(n)) == 2 and not is_expr(A(n)[1], "parameters"):
             st = self.struct_of(self.expr(ctx, A(n)[1]).ty) if fn["s"] in (
                 "eachindex", "IndexStyle", "firstindex", "lastindex", "keys", "axes") else None
@@ -5742,6 +6006,12 @@ class Translator:
         return next((st for st in self.structs.values() if st.fname == t.dname), None) \
             if t is not None and t.base == "derived" else None
 
+    def vec_type(self, base):
+        """Ty of a Vector{Vector{T}}: an array of j2f_vec_<letter>."""
+        dn = "j2f_vec_" + {"integer": "i", "real": "r", "logical": "l"}[base]
+        self.vec_types = getattr(self, "vec_types", set()) | {(dn, base)}
+        return Ty("derived", 1, dn)
+
     def julia_type_name(self, ctx, n):
         """The Julia type named or computed by n (Float64, eltype(x),
         typeof(x)) when the translation knows it, else None."""
@@ -5766,7 +6036,37 @@ class Translator:
             return names[e.ty.base]
         return None
 
+    def identity(self, ctx, op, an, bn):
+        """a === b for arrays and structs: the same object when one is an
+        alias of the other (or the same variable), different otherwise."""
+        def canon(n):
+            if not is_sym(n):
+                return None
+            v = ctx.lookup(n["s"])
+            if v is None:
+                return None
+            return (getattr(v, "assoc_code", None) or v.fname).lower(), v
+        if is_expr(an, "ref") and is_expr(bn, "ref"):
+            # elements of two different arrays of arrays: different objects
+            ea, eb = self.expr(ctx, an), self.expr(ctx, bn)
+            ra, rb = canon({"s": base_symbol(an)}) if base_symbol(an) else None, \
+                canon({"s": base_symbol(bn)}) if base_symbol(bn) else None
+            if ea.ty.rank > 0 and ra and rb and ra[0] != rb[0]:
+                return E(".false." if op == "===" else ".true.", LOG)
+        ca, cb = canon(an), canon(bn)
+        if ca is None or cb is None:
+            return None
+        ta, tb = ca[1].ty, cb[1].ty
+        if not (ta.rank > 0 or ta.base == "derived") or not (tb.rank > 0 or tb.base == "derived"):
+            return None
+        same = ca[0] == cb[0]
+        return E(".true." if same == (op == "===") else ".false.", LOG)
+
     def binop(self, ctx, op, an, bn, dotted=False):
+        if op in ("===", "!==") and not dotted:
+            r = self.identity(ctx, op, an, bn)
+            if r is not None:
+                return r
         if op in ("==", "===", "!=", "!==") and not dotted and (
                 call_name(an) in ("eltype", "typeof") or call_name(bn) in ("eltype", "typeof")):
             ta, tb = self.julia_type_name(ctx, an), self.julia_type_name(ctx, bn)
@@ -5853,6 +6153,8 @@ class Translator:
     # ---- builtin functions: f_<name>(ctx, pos, kw) -> E or None
     def f_length(self, ctx, pos, kw):
         e = self.expr(ctx, pos[0])
+        if self.dict_kv(e.ty):
+            return self.helper_call(f"{e.ty.dname}_length", f"{e.ty.dname}_length({e.code})", INT)
         if e.ty.base == "character" and e.ty.rank == 0:
             return self.helper_call("j2f_length", f"j2f_length({e.code})", INT)
         if is_unit_range(e.ty) and e.ty.rank == 0:
@@ -6721,6 +7023,12 @@ class Translator:
 
     def f_copy(self, ctx, pos, kw):
         e = self.expr(ctx, pos[0])
+        if e.ty.base == "derived" and e.ty.rank > 0 and not getattr(ctx, "no_hoist", 0):
+            # (gfortran copies (x) of an array of a derived type with
+            # allocatable components shallowly): a temporary copy
+            tv = ctx.tmp(e.ty, "copy")
+            ctx.emit(f"{tv.fname} = {e.code}")
+            return E(tv.fname, e.ty)
         if e.ty.rank > 0 and is_simple_designator(e.code):
             # a new array: in parentheses it is a value, not the variable x, so
             # it is never passed as an argument that the callee changes
@@ -7119,6 +7427,233 @@ class Translator:
             ctx.emit(f"{a.code} = unpack({v.code}, {m.code}, {a.code})")
         return True
 
+    # ---- Dict{K,V}: parallel key and value arrays (insertion order)
+    DICT_LETTER = {"integer": "i", "real": "r", "character": "s", "logical": "l"}
+
+    def dict_ty(self, kt, vt):
+        """The Ty of a Dict with keys of type kt and values of type vt (both
+        scalars of integer/real/character/logical), registering its type."""
+        if kt.rank or vt.rank or kt.base not in self.DICT_LETTER or vt.base not in self.DICT_LETTER:
+            return None
+        dn = f"j2f_dict_{self.DICT_LETTER[kt.base]}{self.DICT_LETTER[vt.base]}"
+        self.dict_types = getattr(self, "dict_types", {})
+        self.dict_types[dn] = (kt.base, vt.base)
+        if kt.base == "character" or vt.base == "character":
+            self.uses_strings = True
+        self.dict_helpers(dn)
+        return Ty("derived", 0, dn)
+
+    def dict_kv(self, ty):
+        return getattr(self, "dict_types", {}).get(ty.dname) if ty is not None and ty.rank == 0 else None
+
+    def dict_type_text(self, dn):
+        kb, vb = self.dict_types[dn]
+        kd = "type(j2f_string)" if kb == "character" else Ty(kb).decl()
+        vd = "type(j2f_string)" if vb == "character" else Ty(vb).decl()
+        return "\n".join([f"type :: {dn}",
+                          f"   ! a Julia Dict{{{self.julia_name(kb)},{self.julia_name(vb)}}}: keys and values "
+                          f"in insertion order",
+                          f"   {kd}, allocatable :: keys(:)", f"   {vd}, allocatable :: vals(:)",
+                          f"end type {dn}"])
+
+    @staticmethod
+    def julia_name(base):
+        return {"integer": "Int", "real": "Float64", "character": "String", "logical": "Bool"}[base]
+
+    def dict_helpers(self, dn):
+        kb, vb = self.dict_types[dn]
+        kdummy = "character(len=*)" if kb == "character" else Ty(kb).decl()
+        vdummy = "character(len=*)" if vb == "character" else Ty(vb).decl()
+        vres = "character(len=:), allocatable" if vb == "character" else Ty(vb).decl()
+        kcmp = "d%keys(i)%s == key" if kb == "character" else (
+            "d%keys(i) .eqv. key" if kb == "logical" else "d%keys(i) == key")
+        knew = "j2f_string(key)" if kb == "character" else "key"
+        vnew = "j2f_string(val)" if vb == "character" else "val"
+        vget = "d%vals(i)%s" if vb == "character" else "d%vals(i)"
+        deps = ["j2f_string"] if "character" in (kb, vb) else []
+        code = {
+            f"{dn}_find": f"""pure function {dn}_find(d, key) result(i)
+   ! the position of key in d, or 0
+   type({dn}), intent(in) :: d
+   {kdummy}, intent(in) :: key
+   integer :: i
+   if (.not. allocated(d%keys)) then
+      i = 0
+      return
+   end if
+   do i = 1, size(d%keys)
+      if ({kcmp}) return
+   end do
+   i = 0
+end function {dn}_find""",
+            f"{dn}_set": f"""subroutine {dn}_set(d, key, val)
+   ! d[key] = val
+   type({dn}), intent(inout) :: d
+   {kdummy}, intent(in) :: key
+   {vdummy}, intent(in) :: val
+   integer :: i
+   if (.not. allocated(d%keys)) then
+      allocate(d%keys(0), d%vals(0))
+   end if
+   i = {dn}_find(d, key)
+   if (i == 0) then
+      d%keys = [d%keys, {knew}]
+      d%vals = [d%vals, {vnew}]
+   else
+      d%vals(i) = {vnew}
+   end if
+end subroutine {dn}_set""",
+            f"{dn}_get": f"""function {dn}_get(d, key) result(val)
+   ! d[key] (an error if key is missing, as Julia's KeyError)
+   type({dn}), intent(in) :: d
+   {kdummy}, intent(in) :: key
+   {vres} :: val
+   integer :: i
+   i = {dn}_find(d, key)
+   if (i == 0) error stop "KeyError: key not found"
+   val = {vget}
+end function {dn}_get""",
+            f"{dn}_getd": f"""function {dn}_getd(d, key, default) result(val)
+   ! get(d, key, default)
+   type({dn}), intent(in) :: d
+   {kdummy}, intent(in) :: key
+   {vdummy}, intent(in) :: default
+   {vres} :: val
+   integer :: i
+   i = {dn}_find(d, key)
+   if (i == 0) then
+      val = default
+   else
+      val = {vget}
+   end if
+end function {dn}_getd""",
+            f"{dn}_delete": f"""subroutine {dn}_delete(d, key)
+   ! delete!(d, key)
+   type({dn}), intent(inout) :: d
+   {kdummy}, intent(in) :: key
+   integer :: i
+   i = {dn}_find(d, key)
+   if (i > 0) then
+      d%keys = [d%keys(:i-1), d%keys(i+1:)]
+      d%vals = [d%vals(:i-1), d%vals(i+1:)]
+   end if
+end subroutine {dn}_delete""",
+            f"{dn}_length": f"""pure function {dn}_length(d) result(n)
+   ! length(d)
+   type({dn}), intent(in) :: d
+   integer :: n
+   n = 0
+   if (allocated(d%keys)) n = size(d%keys)
+end function {dn}_length""",
+            f"{dn}_new": f"""function {dn}_new() result(d)
+   ! an empty Dict
+   type({dn}) :: d
+   allocate(d%keys(0), d%vals(0))
+end function {dn}_new""",
+        }
+        for name, text in code.items():
+            j2f_helpers.HELPERS[name] = text
+            j2f_helpers.DEPS[name] = deps + ([f"{dn}_find"] if not name.endswith(("_find", "_length", "_new"))
+                                             else [])
+
+    def dict_from(self, ctx, call):
+        """Dict(k => v, ...), Dict{K,V}(...) or Dict{K,V}(): a temporary
+        filled pair by pair."""
+        f = A(call)[0]
+        pairs = [a for a in A(call)[1:] if call_name(a) == "=>"]
+        others = [a for a in A(call)[1:] if call_name(a) != "=>" and not is_expr(a, "parameters")]
+        where = ctx.proc.where if ctx.proc else {}
+        kt = vt = None
+        if is_expr(f, "curly") and len(A(f)) == 3:
+            kt = self.type_of_typenode(A(f)[1], where)
+            vt = self.type_of_typenode(A(f)[2], where)
+        kes = [self.expr(ctx, A(pr)[1]) for pr in pairs]
+        ves = [self.expr(ctx, A(pr)[2]) for pr in pairs]
+        for e in kes:
+            kt = unify(kt, e.ty) if kt is not None else e.ty
+        for e in ves:
+            vt = unify(vt, e.ty) if vt is not None else e.ty
+        if others or kt is None or vt is None:
+            return None
+        ty = self.dict_ty(kt, vt)
+        if ty is None or getattr(ctx, "no_hoist", 0):
+            return None
+        tv = ctx.tmp(ty, "dict")
+        self.helpers.add(f"{ty.dname}_new")
+        ctx.emit(f"{tv.fname} = {ty.dname}_new()")
+        for k, v in zip(kes, ves):
+            self.helpers.add(f"{ty.dname}_set")
+            ctx.emit(f"call {ty.dname}_set({tv.fname}, {convert_to(k, kt).code}, {convert_to(v, vt).code})")
+        return E(tv.fname, ty)
+
+    def f_haskey(self, ctx, pos, kw):
+        d = self.expr(ctx, pos[0])
+        if self.dict_kv(d.ty):
+            k = self.expr(ctx, pos[1])
+            return self.helper_call(f"{d.ty.dname}_find", f"{d.ty.dname}_find({d.code}, {k.code}) > 0", LOG)
+        return None
+
+    def f_get(self, ctx, pos, kw):
+        d = self.expr(ctx, pos[0])
+        kv = self.dict_kv(d.ty)
+        if kv and len(pos) == 3:
+            k, dflt = self.expr(ctx, pos[1]), self.expr(ctx, pos[2])
+            vt = Ty(kv[1])
+            return self.helper_call(f"{d.ty.dname}_getd",
+                                    f"{d.ty.dname}_getd({d.code}, {k.code}, {convert_to(dflt, vt).code})", vt)
+        return None
+
+    def f_keys(self, ctx, pos, kw):
+        d = self.expr(ctx, pos[0])
+        kv = self.dict_kv(d.ty)
+        if kv:
+            return E(f"{d.code}%keys", STRV if kv[0] == "character" else Ty(kv[0], 1))
+        return None
+
+    def f_values(self, ctx, pos, kw):
+        d = self.expr(ctx, pos[0])
+        kv = self.dict_kv(d.ty)
+        if kv:
+            return E(f"{d.code}%vals", STRV if kv[1] == "character" else Ty(kv[1], 1))
+        return None
+
+    # ---- Set{T}: a vector without repeated elements (tagged "set")
+    def f_Set(self, ctx, pos, kw):
+        if not pos:
+            return None
+        e = self.expr(ctx, pos[0])
+        if e.ty.rank == 1 and e.ty.base in ("integer", "real"):
+            h = "j2f_unique_i" if e.ty.base == "integer" else "j2f_unique_r"
+            return self.helper_call(h, f"{h}({e.code})", Ty(e.ty.base, 1, "set"))
+        return None
+
+    def f_unique(self, ctx, pos, kw):
+        e = self.expr(ctx, pos[0])
+        if e.ty.rank == 1 and e.ty.base in ("integer", "real"):
+            h = "j2f_unique_i" if e.ty.base == "integer" else "j2f_unique_r"
+            return self.helper_call(h, f"{h}({e.code})", e.ty)
+        return None
+
+    def set_op(self, ctx, name, pos):
+        es = [self.expr(ctx, a) for a in pos]
+        if len(es) != 2 or not all(e.ty.rank == 1 and e.ty.base in ("integer", "real") for e in es):
+            return None
+        sfx = "i" if all(e.ty.base == "integer" for e in es) else "r"
+        h = f"j2f_{name}_{sfx}"
+        t = Ty("integer" if sfx == "i" else "real", 1, es[0].ty.dname)
+        if sfx == "r":
+            es = [as_real(e) for e in es]
+        return self.helper_call(h, f"{h}({es[0].code}, {es[1].code})", t)
+
+    def f_union(self, ctx, pos, kw):
+        return self.set_op(ctx, "union", pos)
+
+    def f_intersect(self, ctx, pos, kw):
+        return self.set_op(ctx, "intersect", pos)
+
+    def f_setdiff(self, ctx, pos, kw):
+        return self.set_op(ctx, "setdiff", pos)
+
     def f_isequal(self, ctx, pos, kw):
         if len(pos) == 2:
             return self.operator(ctx, "==", pos)
@@ -7171,6 +7706,11 @@ class Translator:
         ctx.emit("end select")
 
     def f_isa(self, ctx, pos, kw):
+        if pos and is_sym(pos[0]) and len(pos) == 2:
+            v = ctx.lookup(pos[0]["s"])
+            if v is not None and getattr(v, "exc_kind", None):
+                # a caught exception: the type recorded when it was raised
+                return E(f"{v.exc_kind} == {fstring(type_base_name(pos[1]) or jstr(pos[1]))}", LOG, P_CMP)
         g = self.isa_guard(ctx, {"h": "call", "a": [{"s": "isa"}] + list(pos)})
         if g is not None:
             v, ty = g
@@ -7368,7 +7908,24 @@ class Translator:
             mod.append("")
             mod.extend(TIMER_TYPE.split("\n"))
             public.append("j2f_timer")
-        if getattr(self, "uses_strings", False) or any(
+        gdecls = []
+        for g in sorted(getattr(self, "module_vars", ())):
+            t = self.main_tys.get(g, UNK) if hasattr(self, "main_tys") else UNK
+            if not t.known:
+                t = REAL.r(t.rank)
+            fn = translit(g)
+            gdecls.append(decl_line(t, fn, alloc=t.rank > 0) + "   ! a Julia global variable")
+            public.append(fn)
+        for dn, base in sorted(getattr(self, "vec_types", set())):
+            mod.append("")
+            mod.extend([f"type :: {dn}", "   ! an element of a Julia vector of vectors",
+                        f"   {Ty(base).decl()}, allocatable :: v(:)", f"end type {dn}"])
+            public.append(dn)
+        for dn in sorted(getattr(self, "dict_types", {})):
+            mod.append("")
+            mod.extend(self.dict_type_text(dn).split("\n"))
+            public.append(dn)
+        if getattr(self, "uses_strings", False) or getattr(self, "dict_types", None) or any(
                 "j2f_string" in "".join(j2f_helpers.DEPS.get(h, [])) for h in self.helpers):
             mod.append("")
             mod.extend(STRING_TYPE.split("\n"))
@@ -7394,6 +7951,9 @@ class Translator:
                     public.append(m.fname)
         public.extend(generics)
         mod.extend(decl_lines)
+        if gdecls:
+            mod.append("")
+            mod.extend(gdecls)
         for iface, ip in self.ifaces.items():
             if ip.sig is None:
                 continue
@@ -7513,6 +8073,8 @@ class Translator:
         for k, (_, lines, p) in enumerate(chunks):
             if p is None or p.family is not None or p.elemental or not lines:
                 continue
+            if getattr(p, "globals", None):
+                continue      # it uses module (global) variables
             if any(prm.ty is not None and prm.ty.base == "function" for prm in p.params):
                 continue
             if p.kind == "function" and any(v == "inout" for v in p.intents.values()):
@@ -7933,6 +8495,30 @@ def dict_pairs(n):
             return None
         pairs.append((A(a)[1], A(a)[2]))
     return pairs if pairs else None
+
+
+def let_statements(ctx, n):
+    """The statements of 'let x = a, y ... body end' with the bound names
+    renamed (a let block makes new local variables)."""
+    binds = A(n)[0]
+    items = A(binds) if is_expr(binds, "block") else ([binds] if binds is not None else [])
+    mapping, out = {}, []
+    k = getattr(ctx, "n_let", 0)
+    for b in items:
+        if is_line(b):
+            continue
+        if is_expr(b, "=") and is_sym(A(b)[0]):
+            k += 1
+            new = f"{A(b)[0]['s']}_let{k}"
+            out.append({"h": "=", "a": [{"s": new}, substitute(A(b)[1], mapping)]})
+            mapping[A(b)[0]["s"]] = {"s": new}
+        elif is_sym(b):
+            k += 1
+            new = f"{b['s']}_let{k}"
+            mapping[b["s"]] = {"s": new}
+    ctx.n_let = k
+    body = substitute(A(n)[1], mapping)
+    return out + (A(body) if is_expr(body, "block") else [body])
 
 
 def drop_kwsplat(body, name):

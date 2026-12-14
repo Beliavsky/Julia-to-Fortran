@@ -1687,6 +1687,102 @@ function j2f_args() result(a)
 end function j2f_args
 """, deps=["j2f_string"])
 
+helper("j2f_unique_i", """
+pure function j2f_unique_i(a) result(u)
+   ! Julia unique(a) / Set(a): the distinct elements, in first-seen order
+   integer, intent(in) :: a(:)
+   integer, allocatable :: u(:)
+   integer :: i
+   allocate(u(0))
+   do i = 1, size(a)
+      if (.not. any(u == a(i))) u = [u, a(i)]
+   end do
+end function j2f_unique_i
+""")
+
+helper("j2f_unique_r", """
+pure function j2f_unique_r(a) result(u)
+   ! Julia unique(a) / Set(a): the distinct elements, in first-seen order
+   real(dp), intent(in) :: a(:)
+   real(dp), allocatable :: u(:)
+   integer :: i
+   allocate(u(0))
+   do i = 1, size(a)
+      if (.not. any(u == a(i))) u = [u, a(i)]
+   end do
+end function j2f_unique_r
+""")
+
+helper("j2f_union_i", """
+pure function j2f_union_i(a, b) result(u)
+   ! Julia union(a, b)
+   integer, intent(in) :: a(:), b(:)
+   integer, allocatable :: u(:)
+   u = j2f_unique_i([a, b])
+end function j2f_union_i
+""", deps=["j2f_unique_i"])
+
+helper("j2f_union_r", """
+pure function j2f_union_r(a, b) result(u)
+   ! Julia union(a, b)
+   real(dp), intent(in) :: a(:), b(:)
+   real(dp), allocatable :: u(:)
+   u = j2f_unique_r([a, b])
+end function j2f_union_r
+""", deps=["j2f_unique_r"])
+
+helper("j2f_intersect_i", """
+pure function j2f_intersect_i(a, b) result(u)
+   ! Julia intersect(a, b)
+   integer, intent(in) :: a(:), b(:)
+   integer, allocatable :: u(:)
+   integer :: i
+   allocate(u(0))
+   do i = 1, size(a)
+      if (any(b == a(i)) .and. .not. any(u == a(i))) u = [u, a(i)]
+   end do
+end function j2f_intersect_i
+""")
+
+helper("j2f_intersect_r", """
+pure function j2f_intersect_r(a, b) result(u)
+   ! Julia intersect(a, b)
+   real(dp), intent(in) :: a(:), b(:)
+   real(dp), allocatable :: u(:)
+   integer :: i
+   allocate(u(0))
+   do i = 1, size(a)
+      if (any(b == a(i)) .and. .not. any(u == a(i))) u = [u, a(i)]
+   end do
+end function j2f_intersect_r
+""")
+
+helper("j2f_setdiff_i", """
+pure function j2f_setdiff_i(a, b) result(u)
+   ! Julia setdiff(a, b)
+   integer, intent(in) :: a(:), b(:)
+   integer, allocatable :: u(:)
+   integer :: i
+   allocate(u(0))
+   do i = 1, size(a)
+      if (.not. any(b == a(i)) .and. .not. any(u == a(i))) u = [u, a(i)]
+   end do
+end function j2f_setdiff_i
+""")
+
+helper("j2f_setdiff_r", """
+pure function j2f_setdiff_r(a, b) result(u)
+   ! Julia setdiff(a, b)
+   real(dp), intent(in) :: a(:), b(:)
+   real(dp), allocatable :: u(:)
+   integer :: i
+   allocate(u(0))
+   do i = 1, size(a)
+      if (.not. any(b == a(i)) .and. .not. any(u == a(i))) u = [u, a(i)]
+   end do
+end function j2f_setdiff_r
+""")
+
 helper("j2f_equal_i", """
 pure function j2f_equal_i(a, b) result(r)
    ! Julia a == b for integer vectors (same length and elements)
