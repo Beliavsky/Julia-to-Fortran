@@ -30,9 +30,6 @@ end
 struct PSDTriangleCone{T} <: AbstractCone{T}
     n::DefaultInt
 end
-struct GenPowerCone{T} <: AbstractCone{T}
-    dim::DefaultInt
-end
 
 # Clarabel stores the 3x3 data of exponential and power cones in StaticArrays;
 # plain arrays behave the same for the operations tested here. These are for

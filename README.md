@@ -175,13 +175,14 @@ python julia_to_fortran.py examples/infer/infer_lib.jl --infer examples/infer/in
 * `tests/clarabel/make_test.py path/to/Clarabel.jl/src [--qdldl-src
   path/to/QDLDL.jl/src] [--infer]`: checks translated Clarabel code
   numerically. It builds tests from Clarabel's own cone operation files
-  (nonnegative and second-order cones; exponential and power cones) and from
-  the QDLDL package that Clarabel factors its KKT systems with, runs them in
-  Julia, translates, compiles and runs the Fortran, and compares every
-  printed number. The package sources are read from your copies; they are not
-  part of this repository. The QDLDL test runs Julia in the environment
-  `tests/env` (create it with `julia tests/env/setup.jl`; it uses the AMD and
-  QDLDL packages already installed with Clarabel).
+  (nonnegative and second-order cones; exponential and power cones), from its
+  assembly of the sparse KKT matrix, and from the QDLDL package that Clarabel
+  factors its KKT systems with, runs them in Julia, translates, compiles and
+  runs the Fortran, and compares every printed number. The package sources
+  are read from your copies; they are not part of this repository. The QDLDL
+  and KKT tests run Julia in the environment `tests/env` (create it with
+  `julia tests/env/setup.jl`; it uses the AMD, QDLDL and StaticArrays
+  packages already installed with Clarabel).
 * `proc_errors.py file.f90`: compiles a translation with
   `gfortran -fsyntax-only` and lists each procedure with its number of
   compile errors and TODO marks, to show where manual work is needed.
@@ -199,9 +200,11 @@ python julia_to_fortran.py examples/infer/infer_lib.jl --infer examples/infer/in
   manual work.
 * Clarabel.jl's cone operations for the nonnegative, second-order,
   exponential and power cones (`update_scaling!`, `step_length`,
-  `compute_barrier`, `mul_Hs!`, ...) and the QDLDL package's sparse LDL'
-  factorization (factor, solve, update and refactor, dynamic regularization)
-  translate and give the same results as Julia (`tests/clarabel`). QDLDL's
+  `compute_barrier`, `mul_Hs!`, ...), the assembly of the sparse KKT matrix
+  and its index maps (including the sparse expansion of second-order cones),
+  and the QDLDL package's sparse LDL' factorization (factor, solve, update
+  and refactor, dynamic regularization) translate and give the same results
+  as Julia (`tests/clarabel`). QDLDL's
   AMD ordering is replaced by `j2f_amd`, a plain minimum-degree ordering.
 * Clarabel.jl as a whole, without the MathOptInterface, JSON, Python and
   printing files and with `--infer` (driver: `examples/infer/clarabel_driver.jl`):

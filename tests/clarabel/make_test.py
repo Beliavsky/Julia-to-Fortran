@@ -13,6 +13,8 @@ and all printed numbers are compared (as run_tests.py does).
 Tests:
   cone_test    Clarabel's nonnegative and second-order cone operations
   cone3d_test  Clarabel's exponential and power cone operations
+  kkt_test     Clarabel's assembly of the sparse KKT matrix and its index maps,
+               for a nonnegative and a (sparsely expanded) second-order cone
   qdldl_test   the QDLDL package (sparse LDL' factorization) that Clarabel
                uses for its KKT systems: factor, solve, update and refactor,
                dynamic regularization. Its Julia side needs AMD and QDLDL
@@ -40,7 +42,7 @@ import run_tests  # noqa: E402
 # to copy), (source, file) to include, the driver, and translator options
 CASES = {
     "cone_test": dict(
-        header=True,
+        header=["header.jl"],
         copied=[("clarabel", "cones/cone_types.jl", ["NonnegativeCone", "SecondOrderConeSparseData",
                                                      "SecondOrderCone"]),
                 ("clarabel", "utils/mathutils.jl", ["logsafe", "dot_shifted", "sumsq",
@@ -50,7 +52,7 @@ CASES = {
                   ("clarabel", "cones/coneops_socone.jl")],
         driver="driver.jl"),
     "cone3d_test": dict(
-        header=True,
+        header=["header.jl", "header3d.jl"],
         copied=[("clarabel", "cones/cone_types.jl", ["ExponentialCone", "PowerCone"]),
                 ("clarabel", "utils/mathutils.jl", ["logsafe", "dot_shifted", "triangular_number",
                                                     "pack_triu", "cholesky_3x3_explicit_factor!",
@@ -59,8 +61,29 @@ CASES = {
                   ("clarabel", "cones/coneops_expcone.jl"),
                   ("clarabel", "cones/coneops_powcone.jl")],
         driver="driver3d.jl"),
+    "kkt_test": dict(
+        header=["header.jl", "header_kkt.jl"],
+        copied=[("clarabel", "cones/cone_types.jl", ["NonnegativeCone", "SecondOrderConeSparseData",
+                                                     "SecondOrderCone", "GenPowerConeData",
+                                                     "GenPowerCone"]),
+                ("clarabel", "utils/mathutils.jl", ["logsafe", "dot_shifted", "sumsq",
+                                                    "norm_shifted", "triangular_number", "mean"]),
+                # the generalized power cone's size and structure only: its
+                # other operations need the nonsymmetric cone code
+                ("clarabel", "cones/coneops_genpowcone.jl", ["dim1", "dim2", "dim", "degree", "numel",
+                                                             "is_sparse_expandable", "is_symmetric",
+                                                             "Hs_is_diagonal"])],
+        included=[("clarabel", "cones/coneops_defaults.jl"),
+                  ("clarabel", "cones/coneops_symmetric_common.jl"),
+                  ("clarabel", "cones/coneops_nncone.jl"),
+                  ("clarabel", "cones/coneops_socone.jl"),
+                  ("clarabel", "utils/csc_assembly.jl"),
+                  ("clarabel", "kktsolvers/direct-ldl/directldl_datamaps.jl"),
+                  ("clarabel", "kktsolvers/direct-ldl/directldl_kkt_assembly.jl")],
+        driver="driver_kkt.jl",
+        project="tests/env"),
     "qdldl_test": dict(
-        header=False,
+        header=[],
         copied=[],
         included=[("qdldl", "QDLDL.jl")],
         driver="driver_qdldl.jl",
@@ -72,7 +95,8 @@ CASES = {
 
 def extract(path, name):
     """The top-level struct or function definition of name in a Julia file:
-    from its first line to the next line that is just 'end'."""
+    from its first line to the next line that is just 'end', or else its
+    one-line definitions (name(...) = ...)."""
     lines = path.read_text(encoding="utf-8").replace("\r\n", "\n").split("\n")
     pat = re.compile(rf"^(mutable struct|struct|function|@inline function)\s+{re.escape(name)}(?=[\s({{<])")
     for k, ln in enumerate(lines):
@@ -82,11 +106,14 @@ def extract(path, name):
                 out.append(ln2)
                 if ln2.rstrip() == "end":
                     return "\n".join(out)
+    one = [ln for ln in lines if re.match(rf"^{re.escape(name)}\(.*\)\s*(where\s*\{{[^}}]*\}}\s*)?=", ln)]
+    if one:
+        return "\n".join(one)
     raise SystemExit(f"definition of {name} not found in {path}")
 
 
 def build(srcs, out_dir, name, case):
-    parts = [(HERE / "header.jl").read_text(encoding="utf-8")] if case["header"] else []
+    parts = [(HERE / h).read_text(encoding="utf-8") for h in case["header"]]
     for which, rel, names in case["copied"]:
         parts.append(f"# ---- copied from {which} {rel}")
         parts.extend(extract(srcs[which] / rel, n) for n in names)

@@ -648,6 +648,7 @@ class Ctx:
         self.parent = None      # host procedure's context, for an internal procedure
         self.local_funcs = {}   # local function name -> (parameter nodes, body block, line)
         self.internals_used = {}  # local function name -> Proc (internal procedure)
+        self.stateful = {}      # Iterators.Stateful variable -> (array node, counter Var)
 
     # ---- variables
     def unique(self, base):
@@ -741,7 +742,8 @@ ELEMENTAL_MATH = {"sqrt": "sqrt", "exp": "exp", "log": "log", "log10": "log10",
 STRIP_MACROS = {"@inbounds", "@views", "@view", "@simd", "@inline", "@noinline",
                 "@fastmath", "@propagate_inbounds", "@inline_meta", "@polly",
                 "@turbo", "@avx", "@timeit", "@time", "@elapsed", "@static",
-                "@nospecialize", "@specialize"}
+                "@nospecialize", "@specialize",
+                "@conedispatch"}   # Clarabel's if-chain over cone types: dynamic dispatch instead
 
 MUTATING_BUILTINS = {"fill!", "copyto!", "copy!", "push!", "append!", "resize!",
                      "empty!", "mul!", "lmul!", "rmul!", "ldiv!", "sort!",
@@ -901,6 +903,9 @@ class Translator:
                 self.items.append(("const", jn, file, line))
             else:
                 self.items.append(("todo", "unsupported const", file, line))
+        elif h == "macro":
+            self.items.append(("comment", "Julia macro definition (not translated): "
+                               + self.source_line(file, line), file, line))
         elif h in ("using", "import", "export", "public"):
             self.items.append(("comment", "Julia: " + self.source_line(file, line), file, line))
         elif h == "abstract":
@@ -956,9 +961,16 @@ class Translator:
             self.script.append((file, line, s))
             self.items.append(("script", s, file, line))
 
-    def returns_nothing(self, v):
-        """True if v is a call of package procedures that all return nothing."""
+    def returns_nothing(self, v, p=None):
+        """True if v is a call of package procedures that all return nothing,
+        or (in procedure p) of an untyped argument that p elsewhere calls as a
+        statement (a callback such as updateFcn)."""
         name = call_name(v)
+        if p is not None and name and is_sym(A(v)[0]) and any(
+                prm.jname == name and prm.tynode is None for prm in p.params):
+            stmts = [x for x in walk(p.body) if is_expr(x, "block")]
+            return any(call_name(st) == name and st is not v
+                       for b in stmts for st in A(b))
         ms = self.procs.get(name) if name else None
         return bool(ms) and all(m.kind == "subroutine" and not m.n_out and m.ret_param is None
                                 for m in ms)
@@ -1008,7 +1020,7 @@ class Translator:
         if not pos:
             return False
         t = self.expr(ctx, pos[0]).ty
-        if t.base != "derived":
+        if t.base != "derived" or t.rank != 0:
             return False
         anc = type_ancestors(t.dname)
         for m in ms:
@@ -1328,8 +1340,38 @@ class Translator:
         return None
 
     # ---- analysis
+    def find_delegations(self):
+        """Base.iterate(S::X) = iterate(S.f) and Base.getindex(S::X, i) = S.f[i]:
+        iterating over or indexing an X means its field f."""
+        for name in ("iterate", "getindex"):
+            for m in list(self.procs.get(name, [])):
+                st = self.first_arg_type(m)
+                rs = real_stmts(m.body)
+                if st is None or not rs or len(m.params) < 1:
+                    continue
+                e = A(rs[-1])[0] if is_expr(rs[-1], "return") else rs[-1]
+                while is_expr(e, "macrocall"):
+                    e = [x for x in A(e)[1:] if not is_line(x)][-1]
+                x = m.params[0].jname
+                f = None
+                if name == "iterate" and call_name(e) == "iterate" and field_access(A(e)[1]) \
+                        and is_sym(A(A(e)[1])[0], x):
+                    f = A(A(e)[1])[1]["q"]["s"]
+                if name == "getindex" and is_expr(e, "ref") and field_access(A(e)[0]) \
+                        and is_sym(A(A(e)[0])[0], x):
+                    f = A(A(e)[0])[1]["q"]["s"]
+                if f is not None:
+                    st.iter_field = f
+                    self.procs[name].remove(m)
+                    k = next(i for i, it in enumerate(self.items) if it[0] == "proc" and it[1] is m)
+                    self.items[k] = ("comment", f"Julia {name} of {st.jname} delegates to its field "
+                                     f"{f}: used directly", self.items[k][2], self.items[k][3])
+            if name in self.procs and not self.procs[name]:
+                del self.procs[name]
+
     def setup(self):
         self.find_sole_implementations()
+        self.find_delegations()
         names = set()
         for name, st in self.structs.items():
             names.add(st.fname.lower())
@@ -1446,13 +1488,22 @@ class Translator:
                         continue
                     vals = [A(r)[0] for r in walk(p.body) if is_expr(r, "return") and A(r)
                             and A(r)[0] is not None and not is_sym(A(r)[0], "nothing")]
-                    if vals and all(self.returns_nothing(v) for v in vals):
+                    if vals and all(self.returns_nothing(v, p) for v in vals):
                         p.kind = "subroutine"
                         p.result_jname = None
                         changed = True
         # a method that returns nothing (typically a placeholder for the
         # abstract type whose body only raises an error) becomes a function
         # when the other methods of its family return a value
+        for fname_j, fam in list(self.families.items()):
+            outs = {m.n_out for m in fam.methods if m.n_out}
+            if len(outs) > 1:
+                # Dsigns returns 2 values for one type and 3 for another: no
+                # common signature, so plain procedures under a generic name
+                del self.families[fname_j]
+                for m in fam.methods:
+                    m.family = None
+                    m.generic = fam.binding
         groups = [fam.methods for fam in self.families.values()]
         # (and likewise the specific procedures of one generic interface,
         # which must be all functions or all subroutines)
@@ -1472,6 +1523,10 @@ class Translator:
                     if m.kind == "subroutine" and not m.n_out and m.ret_param is None:
                         m.n_out = n
                         m.out_names = [None] * n
+                if len({tuple(m.out_names) for m in ms}) > 1:
+                    # overriding procedures need the same argument names: out1, out2, ...
+                    for m in ms:
+                        m.out_names = [None] * len(m.out_names)
             kinds = {m.kind for m in ms}
             if kinds == {"function", "subroutine"}:
                 subs = [m for m in ms if m.kind == "subroutine"]
@@ -1569,6 +1624,31 @@ class Translator:
         p.local_tys.update(p.inferred_locals)
 
     def setup_proc(self, p):
+        # f(::Type{Z}, x): Z is bound from the calls (a type, not a value) and
+        # the argument is dropped from the Fortran procedure
+        if not hasattr(p, "type_params"):
+            p.type_params = []
+            keep = []
+            k = 0
+            for prm in p.params:
+                tn = prm.tynode
+                z = None
+                if not prm.keyword and is_expr(tn, "curly") and qname(A(tn)[0]) == "Type" \
+                        and len(A(tn)) == 2:
+                    if is_sym(A(tn)[1]):
+                        z = A(tn)[1]["s"]       # ::Type{T}
+                    elif is_expr(A(tn)[1], "<:"):
+                        z = prm.jname           # T::Type{<:AbstractFloat}
+                if z is not None:
+                    p.type_params.append((k, z))
+                    p.where.setdefault(z, REAL)
+                    if z != prm.jname:
+                        p.where.setdefault(prm.jname, p.where[z])
+                else:
+                    keep.append(prm)
+                if not prm.keyword:
+                    k += 1
+            p.params = keep
         for prm in p.params:
             if type_base_name(prm.tynode) == "Function":
                 prm.tynode = None
@@ -1880,6 +1960,9 @@ class Translator:
                     t = self.passed_type(p.body, prm.jname)
                     if t is not None:
                         v.ty = t
+                    elif any(call_name(x) == prm.jname for x in walk(p.body)):
+                        # called but never given a function here: an external procedure
+                        v.ty = Ty("function")
         # out variables
         if p.kind == "subroutine" and p.n_out:
             for k, nm in enumerate(p.out_names):
@@ -1900,7 +1983,29 @@ class Translator:
         # optional arguments: body uses a local copy
         prologue_ind = ctx.ind
         ctx.lo_line = p.line
+        # in a type-bound method, an argument declared with a concrete type
+        # whose family-wide type is polymorphic (map::SOCExpansionMap in
+        # _csc_fill_sparsecone): select that type around the body
+        selects = []
+        if p.family is not None:
+            for prm in p.params[1:]:
+                own = self.type_of_typenode(prm.tynode, p.where)
+                v = ctx.vars[prm.jname]
+                if own is not None and own.base == "derived" and not own.poly and own.rank == 0 \
+                        and v.ty.poly and v.ty.dname != own.dname:
+                    ctx.emit(f"select type ({v.fname})")
+                    ctx.emit(f"type is ({own.dname})")
+                    ctx.ind += 1
+                    selects.append((v, v.ty))
+                    v.ty = own
         self.block(ctx, p.body, top=True)
+        for v, ty in reversed(selects):
+            ctx.flush_todos()
+            ctx.ind -= 1
+            ctx.emit("class default")
+            ctx.emit(f'   error stop "{p.jname}: argument {v.jname} has an unexpected type"')
+            ctx.emit("end select")
+            v.ty = ty
         ctx.flush_todos()
         body_lines = ctx.lines
         # internal procedures (local functions) after contains
@@ -1994,7 +2099,7 @@ class Translator:
                 elif ty.dname:
                     dl = f"   procedure({ty.dname}) :: {dname}"
                 else:
-                    dl = f"   ! TODO(j2f): interface of procedure argument {prm.jname}\n   external :: {dname}"
+                    dl = f"   external :: {dname}   ! j2f: no call passes it a function to take the interface from"
                 decls.append(dl)
                 sig.append(dl)
                 continue
@@ -2184,6 +2289,11 @@ class Translator:
         v = ctx.vars.get(name)
         if v is not None and v.role in ("param", "result", "out"):
             return None
+        if call_name(rhs) == "popfirst!" and len(A(rhs)) == 2 and is_sym(A(rhs)[1]) \
+                and A(rhs)[1]["s"] in ctx.stateful and assignment_count(ctx.proc.body, name) == 1:
+            # x = popfirst!(it): x is the element itself (changes to it reach xs)
+            e = self.stateful_next(ctx, A(rhs)[1]["s"])
+            return (name, e) if is_simple_designator(e.code) else None
         body = ctx.proc.body if ctx.proc.body is not None else None
         if body is None or assignment_count(body, name) != 1:
             return None
@@ -2534,7 +2644,7 @@ class Translator:
             if not is_last:
                 ctx.emit("return")
             return
-        if is_expr(val, "call") and self.returns_nothing(val):
+        if is_expr(val, "call") and self.returns_nothing(val, ctx.proc):
             # return f(x) where f returns nothing: call it, then return
             self.call_stmt(ctx, val)
             if not is_last:
@@ -2598,6 +2708,16 @@ class Translator:
             ctx.ind -= 1
             ctx.emit(c)
 
+    def iterable(self, ctx, n):
+        """An array to iterate over for n: n itself, or for a struct whose
+        Base.iterate/getindex delegate to one of its fields (CompositeCone ->
+        its cones), that field."""
+        e = self.expr(ctx, n)
+        st = self.struct_of(e.ty) if e.ty.rank == 0 else None
+        if st is not None and getattr(st, "iter_field", None):
+            return self.expr(ctx, {"h": ".", "a": [n, {"q": {"s": st.iter_field}}]})
+        return e
+
     def bind_element(self, ctx, jname, arr, idx, pre, closers):
         """Make loop variable jname refer to element idx of array arr. Elements
         of derived types are bound with associate, so that changes made
@@ -2621,7 +2741,7 @@ class Translator:
         if is_expr(var, "tuple") and call_name(it) == "enumerate" and len(A(var)) == 2 \
                 and all(is_sym(v) for v in A(var)):
             k, x = A(var)
-            arr = self.expr(ctx, A(it)[1])
+            arr = self.iterable(ctx, A(it)[1])
             kv = ctx.var(k["s"], INT, role="loop")
             ctx.emit(f"do {kv.fname} = 1, size({arr.code})")
             ctx.ind += 1
@@ -2629,7 +2749,7 @@ class Translator:
             self.bind_element(ctx, x["s"], arr, kv.fname, pre, closers)
             return closers
         if is_expr(var, "tuple") and call_name(it) == "zip" and all(is_sym(v) for v in A(var)):
-            arrs = [self.expr(ctx, a) for a in A(it)[1:]]
+            arrs = [self.iterable(ctx, a) for a in A(it)[1:]]
             iv = ctx.tmp(INT, "i")
             ctx.emit(f"do {iv.fname} = 1, size({arrs[0].code})")
             ctx.ind += 1
@@ -2651,7 +2771,7 @@ class Translator:
             closers.append("end do")
             return closers
         # iterate over the elements of an array
-        arr = self.expr(ctx, it)
+        arr = self.iterable(ctx, it)
         if arr.ty.rank >= 1 or not arr.ty.known:
             iv = ctx.tmp(INT, "i")
             if arr.ty.rank > 1:
@@ -2746,6 +2866,22 @@ class Translator:
             return
         if is_expr(rhs, "macrocall") and (qname(A(rhs)[0]) or "") in ("@sprintf", "Printf.@sprintf"):
             self.sprintf_assign(ctx, lhs, [a for a in A(rhs)[1:] if not is_line(a)])
+            return
+        if is_sym(lhs) and call_name(rhs) == "Stateful" and len(A(rhs)) == 2:
+            # it = Iterators.Stateful(xs): a counter over xs
+            cv = ctx.tmp(INT, "next")
+            ctx.stateful[lhs["s"]] = (A(rhs)[1], cv)
+            ctx.emit(f"{cv.fname} = 0")
+            return
+        if call_name(rhs) == "popfirst!" and len(A(rhs)) == 2 and is_sym(A(rhs)[1]) \
+                and A(rhs)[1]["s"] in ctx.stateful:
+            e = self.stateful_next(ctx, A(rhs)[1]["s"])
+            t = self.lhs(ctx, lhs, e.ty)
+            if t.ty.poly and t.ty.rank == 0:
+                ctx.emit(f"if (allocated({t.code})) deallocate({t.code})")
+                ctx.emit(f"allocate({t.code}, source={e.code})")
+            else:
+                ctx.emit(f"{t.code} = {e.code}")
             return
         if call_name(rhs) in ("pop!", "popfirst!") and len(A(rhs)) == 2:
             a = self.expr(ctx, A(rhs)[1])
@@ -3074,6 +3210,13 @@ class Translator:
         ctx.emit("end if")
         return True
 
+    def stateful_next(self, ctx, name):
+        """popfirst!(it) for it = Iterators.Stateful(xs): advance the counter
+        and give the element."""
+        arr_node, cv = ctx.stateful[name]
+        ctx.emit(f"{cv.fname} = {cv.fname} + 1")
+        return self.index(ctx, {"h": "ref", "a": [arr_node, {"s": cv.jname}]})
+
     def typed_vect(self, ctx, n):
         """Julia parses T[a, b] as indexing; return it as a typed_vect node if
         the base names a type rather than a variable."""
@@ -3085,7 +3228,8 @@ class Translator:
                 b["s"] in self.structs or b["s"] in self.abstracts or b["s"] in where
                 or b["s"] in FLOAT_NAMES or b["s"] in INT_NAMES or b["s"] in ("Bool", "String")):
             return {"h": "typed_vect", "a": A(n)}
-        if is_expr(b, "curly") and type_base_name(b) in (set(self.structs) | set(self.abstracts)):
+        if is_expr(b, "curly") and type_base_name(b) in (set(self.structs) | set(self.abstracts)
+                                                         | RANGE_TYPES):
             return {"h": "typed_vect", "a": A(n)}
         return n
 
@@ -3305,6 +3449,12 @@ class Translator:
             self.print_stmt(ctx, pos[-1:], newline=True)
             return
         if name == "flush":
+            return
+        v = ctx.lookup(name) if name else None
+        if v is not None and v.ty.base == "function" and is_sym(A(s)[0]):
+            # a call through a procedure argument, as a statement
+            es = [self.expr(ctx, a) for a in pos]
+            ctx.emit(wrap_call(f"call {v.fname}", [e.code for e in es]))
             return
         if name in self.procs and self.use_user_method(ctx, name, pos):
             callee, args, m = self.proc_call(ctx, name, pos, kw)
@@ -3592,6 +3742,19 @@ class Translator:
                 if not es:
                     return E(f"[{et.decl()} ::]", et.r(1))
                 return E(wrap_list([e.code for e in es]), et.r(1))
+            if et is not None and et.base == "derived" and et.poly and not getattr(ctx, "no_hoist", 0):
+                # Shape[a, b] passed as a value: build the array of boxes first
+                tv = ctx.tmp(et.r(1), "arr")
+                items = A(n)[1:]
+                ctx.emit(f"allocate({tv.fname}({len(items)}))")
+                for k, x in enumerate(items, 1):
+                    ctx.emit(f"allocate({tv.fname}({k})%x, source={self.expr(ctx, x).code})")
+                return E(tv.fname, et.r(1))
+            if et is not None and et.base == "derived" and not et.poly:
+                es = [self.expr(ctx, x) for x in A(n)[1:]]
+                if not es:
+                    return E(f"[{et.dname} ::]", et.r(1))
+                return E(wrap_list([e.code for e in es]), et.r(1))
             ctx.todo(f"typed array literal {jstr(A(n)[0])}[...] outside an assignment")
             return E("j2f_todo_typed_vect", et.r(1) if et else UNK)
         if h in ("vcat", "hcat", "typed_vcat", "typed_hcat"):
@@ -3682,6 +3845,9 @@ class Translator:
         return E(sign + s, REAL)
 
     def symbol(self, ctx, s):
+        if s.startswith("#") and s in ctx.vars:
+            v = ctx.vars[s]
+            return E(v.fname, v.ty)
         if s in ctx.vars:
             v = ctx.vars[s]
             return E(v.fname, v.ty)
@@ -3757,6 +3923,11 @@ class Translator:
         idx = a[1:]
         if not idx:
             return base   # x[] dereferences a Ref
+        st = self.struct_of(base.ty) if base.ty.rank == 0 else None
+        if st is not None and getattr(st, "iter_field", None):
+            # S[i] with getindex delegating to a field (CompositeCone: S.cones[i])
+            return self.index(ctx, {"h": "ref", "a": [{"h": ".", "a": [a[0], {"q": {"s": st.iter_field}}]}]
+                                    + list(idx)})
         rank = base.ty.rank
         if base.ty.base == "derived" and base.ty.dname == "sparse_csc":
             es = [self.expr(ctx, i) for i in idx]
@@ -4223,6 +4394,16 @@ class Translator:
     def hof(self, ctx, name, pos, kw):
         """count/sum/map/filter/findall/... with a function argument: apply the
         function's body to whole arrays with elementwise operations."""
+        if name == "mapreduce" and len(pos) == 3:
+            # mapreduce(f, +, xs) is sum(f, xs) (and * prod, max maximum, min minimum)
+            red = {"+": "sum", "*": "prod", "max": "maximum", "min": "minimum"}.get(qname(pos[1]) or "")
+            if red is None:
+                return None
+            if red == "sum" and qname(pos[0]) == "length":
+                arr = self.iterable(ctx, pos[2])
+                if arr.ty.rank == 1 and arr.ty.base in ("real", "integer", "logical"):
+                    return E(f"size({arr.code})", INT)   # length of a number is 1
+            name, pos = red, [pos[0], pos[2]]
         lam = self.as_lambda(ctx, pos[0])
         if lam is None or len(pos) < 2:
             return None
@@ -4230,6 +4411,12 @@ class Translator:
         arrays = pos[1:]
         if len(arrays) != len(ps):
             return None
+        kw = [(k, v) for k, v in kw if not (k == "init" and (is_int(v) or is_float(v))
+                                            and float(v.get("i", v.get("f", "1"))) == 0)]
+        first = self.iterable(ctx, arrays[0])
+        if first.ty.base == "derived" and len(arrays) == 1 and name in HOF_REDUCE \
+                and not getattr(ctx, "no_hoist", 0):
+            return self.hof_loop(ctx, name, ps[0], body, first)
         mapped = dotify(substitute(body, dict(zip(ps, arrays))))
         ctx.no_hoist = getattr(ctx, "no_hoist", 0) + 1
         try:
@@ -4255,6 +4442,52 @@ class Translator:
             back = ", back=.true." if name == "findlast" else ""
             return E(f"findloc({m.code}, .true., 1{back})", INT)
         return None
+
+    def hof_loop(self, ctx, name, param, body, arr):
+        """count/sum/any/all/maximum/minimum of f over an array of structs
+        (Fortran has no elementwise calls on those): a loop into a temporary."""
+        iv = ctx.tmp(INT, "i")
+        x = ctx.var(param, arr.ty.elem(), role="assoc")
+        x.role = "assoc"
+        x.ty = arr.ty.elem()
+        sel = f"{arr.code}({iv.fname})" + ("%x" if arr.ty.poly else "")
+        saved = ctx.lines
+        ctx.lines = []
+        ind0 = ctx.ind
+        ctx.ind = ind0 + 2
+        val = self.expr(ctx, body)
+        inner = ctx.lines
+        ctx.lines = saved
+        ctx.ind = ind0
+        if name == "count":
+            acc = ctx.tmp(INT, "count")
+            init, update = "0", f"if ({val.code}) {acc.fname} = {acc.fname} + 1"
+        elif name in ("any", "all"):
+            acc = ctx.tmp(LOG, name)
+            init = ".false." if name == "any" else ".true."
+            op = ".or." if name == "any" else ".and."
+            update = f"{acc.fname} = {acc.fname} {op} {paren(val, P_AND + 0.5)}"
+        else:
+            t = val.ty if val.ty.known else REAL
+            acc = ctx.tmp(t, name)
+            zero = "0.0_dp" if t.base == "real" else "0"
+            if name in ("sum", "prod"):
+                init = zero if name == "sum" else ("1.0_dp" if t.base == "real" else "1")
+                op = "+" if name == "sum" else "*"
+                update = f"{acc.fname} = {acc.fname} {op} {paren(val, P_MUL + 0.5)}"
+            else:
+                big = "huge(1.0_dp)" if t.base == "real" else "huge(0)"
+                init = f"-{big}" if name == "maximum" else big
+                fn = "max" if name == "maximum" else "min"
+                update = f"{acc.fname} = {fn}({acc.fname}, {val.code})"
+        ctx.emit(f"{acc.fname} = {init}")
+        ctx.emit(f"do {iv.fname} = 1, size({arr.code})")
+        ctx.emit(f"   associate ({x.fname} => {sel})")
+        ctx.lines.extend(inner)
+        ctx.emit(f"      {update}")
+        ctx.emit("   end associate")
+        ctx.emit("end do")
+        return E(acc.fname, acc.ty)
 
     def lambda_value(self, ctx, n):
         """An anonymous function used as a value (passed to a procedure): a
@@ -4371,6 +4604,22 @@ class Translator:
         """Callee and arguments for a call of translated procedure name:
         ('obj%binding', args without obj, method) for a type-bound call,
         else ('procedure', args, method)."""
+        ms = self.procs.get(name, [])
+        tps = getattr(ms[0], "type_params", None) if ms else None
+        if tps:
+            # f(Int, x) for f(::Type{Z}, x): bind Z, drop the type argument
+            where = ctx.proc.where if ctx.proc else {}
+            drop = set()
+            for k, z in tps:
+                if k < len(pos):
+                    t = self.type_of_typenode(pos[k], where)
+                    if t is not None:
+                        for m in ms:
+                            m.where[z] = t
+                    drop.add(k)
+            keep = [k for k in range(len(pos)) if k not in drop]
+            pos = [pos[k] for k in keep]
+            arg_es = [arg_es[k] for k in keep] if arg_es is not None else None
         if arg_es is None:
             arg_es = [self.expr(ctx, a) for a in pos]
         m = self.resolve(name, [e.ty for e in arg_es], len(kw))
@@ -4646,6 +4895,9 @@ class Translator:
         return E(f"rank({self.expr(ctx, pos[0]).code})", INT)
 
     def f_isempty(self, ctx, pos, kw):
+        r = self.f_isempty_stateful(ctx, pos)
+        if r is not None:
+            return r
         e = self.expr(ctx, pos[0])
         return E(f"size({e.code}) == 0", LOG, P_CMP)
 
@@ -5171,9 +5423,8 @@ class Translator:
         t = e.ty
         if t.base == "derived":
             name = t.dname[:-2] if t.dname.endswith("_t") else t.dname
-            if t.poly:
-                ctx.todo(f"typeof of a polymorphic value gives its declared type {name}; "
-                         f"use select type for the dynamic type")
+            # (for a polymorphic value this is its declared type, which is
+            # enough for the error messages Clarabel uses typeof in)
         else:
             name = {"real": "Float64", "integer": "Int64", "logical": "Bool",
                     "character": "String", "complex": "ComplexF64"}.get(t.base, "Any")
@@ -5259,6 +5510,20 @@ class Translator:
         return self.to_str(ctx, self.expr(ctx, pos[0])) if pos else None
 
     f_Symbol = f_String
+
+    def f_peek(self, ctx, pos, kw):
+        if pos and is_sym(pos[0]) and pos[0]["s"] in ctx.stateful:
+            arr_node, cv = ctx.stateful[pos[0]["s"]]
+            return self.index(ctx, {"h": "ref", "a": [arr_node, {"h": "call", "a": [
+                {"s": "+"}, {"s": cv.jname}, {"i": "1"}]}]})
+        return None
+
+    def f_isempty_stateful(self, ctx, pos):
+        if pos and is_sym(pos[0]) and pos[0]["s"] in ctx.stateful:
+            arr_node, cv = ctx.stateful[pos[0]["s"]]
+            arr = self.iterable(ctx, arr_node)
+            return E(f"{cv.fname} >= size({arr.code})", LOG, P_CMP)
+        return None
 
     def f_sizehint_b(self, ctx, pos, kw):
         return self.expr(ctx, pos[0])   # only a performance hint in Julia
@@ -5959,7 +6224,7 @@ IO_NAMES = {"io", "stream", "ostream", "out", "fio", "logio", "outio", "iostream
 
 HOF_REDUCE = {"sum": "sum", "prod": "product", "maximum": "maxval", "minimum": "minval",
               "any": "any", "all": "all", "count": "count"}
-HOF_NAMES = set(HOF_REDUCE) | {"map", "filter", "findall", "findfirst", "findlast"}
+HOF_NAMES = set(HOF_REDUCE) | {"map", "filter", "findall", "findfirst", "findlast", "mapreduce"}
 
 
 def value_symbols(n):
