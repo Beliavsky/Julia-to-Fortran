@@ -165,6 +165,12 @@ python julia_to_fortran.py examples/infer/infer_lib.jl --infer examples/infer/in
   Julia, translates it, compiles it with gfortran (`-std=f2018 -fcheck=all`),
   runs it, and compares all numbers printed by the two programs; `--infer`
   and `--split` also test those modes.
+* `tests/cones/make_cone_test.py path/to/Clarabel.jl/src [--infer]`: checks
+  translated Clarabel code numerically. It builds a test from Clarabel's own
+  nonnegative and second-order cone operation files (plus the few definitions
+  they need), runs it in Julia, translates, compiles and runs the Fortran, and
+  compares every printed number. Clarabel's source is read from your copy; it
+  is not part of this repository.
 * `proc_errors.py file.f90`: compiles a translation with
   `gfortran -fsyntax-only` and lists each procedure with its number of
   compile errors and TODO marks, to show where manual work is needed.
@@ -180,6 +186,12 @@ python julia_to_fortran.py examples/infer/infer_lib.jl --infer examples/infer/in
   `QDLDL_solve`, the permutations) and the workspace constructor compile; the
   high-level API (AMD ordering, `Diagonal`, `triu` of dense matrices) needs
   manual work.
-* Clarabel.jl, without the MathOptInterface, JSON, Python and printing files:
-  about 690 procedures, of which about 320 compile with no errors and about
-  280 also have no TODO marks.
+* Clarabel.jl's nonnegative and second-order cone operations
+  (`update_scaling!`, `step_length`, `compute_barrier`, `mul_W!`, ...)
+  translate without TODO marks and give the same results as Julia
+  (`tests/cones`).
+* Clarabel.jl as a whole, without the MathOptInterface, JSON, Python and
+  printing files and with `--infer` (driver: `examples/infer/clarabel_driver.jl`):
+  about 690 procedures, of which about 460 compile with no errors and about
+  400 also have no TODO marks. Most of the rest is the chordal decomposition
+  (sets, dictionaries, iterators) and code around MathOptInterface.

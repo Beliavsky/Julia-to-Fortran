@@ -545,6 +545,7 @@ class Struct:
         self.ftys = {}          # field jname -> Ty
         self.fnames = {}        # field jname -> Fortran name
         self.parent = None      # Julia name of the abstract supertype, if any
+        self.optional = set()   # fields that may be nothing (allocatable scalars)
         self.bindings = []      # (binding name, procedure name)
 
 
@@ -1113,6 +1114,17 @@ class Translator:
             return Ty("derived", 0, self.structs[self.sole_impl[jname]].fname)
         return Ty("derived", 0, self.abstracts[jname].fname, poly=True)
 
+    def allows_nothing(self, tn):
+        """True for Union{Nothing, X} or an alias such as Option{X} of it."""
+        if is_expr(tn, "curly"):
+            base = qname(A(tn)[0])
+            if base == "Union":
+                return any(is_sym(t, "Nothing") for t in A(tn)[1:])
+            if base in self.param_aliases:
+                ps, body = self.param_aliases[base]
+                return self.allows_nothing(substitute(body, dict(zip(ps, A(tn)[1:]))))
+        return False
+
     def find_sole_implementations(self):
         """Abstract types with exactly one concrete struct below them."""
         parent = {}
@@ -1190,6 +1202,14 @@ class Translator:
                 inner = [t for t in targs if not is_sym(t, "Nothing") and not is_sym(t, "Missing")]
                 if len(inner) == 1:
                     return self.type_of_typenode(inner[0], where)
+                tys = [self.type_of_typenode(t, where) for t in inner]
+                if tys and all(t is not None and t.base == "derived" and t.rank == 0 for t in tys):
+                    # Union{NonnegativeCone{T}, SecondOrderCone{T}}: the common ancestor
+                    out = tys[0]
+                    for t in tys[1:]:
+                        out = unify(out, t)
+                    if out.dname != tys[0].dname or len({t.dname for t in tys}) == 1:
+                        return out
                 return None
             if base == "Type":
                 return Ty("type")
@@ -1300,9 +1320,13 @@ class Translator:
                       "j2f_fld", "j2f_cld", "sparse_csc", "pi", "discard_"})
         self.global_lower = names
         for st in [o for k, o, f, l in self.items if k == "struct"]:
+            st.optional = set()
             for fj, tn in st.fields:
                 t = self.type_of_typenode(tn, st.where)
                 st.ftys[fj] = t if t is not None else UNK
+                if t is not None and t.base == "derived" and t.rank == 0 and not t.poly \
+                        and self.allows_nothing(tn):
+                    st.optional.add(fj)     # stored as an allocatable component
                 fn = translit(fj)
                 if fn.lower() in FORTRAN_AVOID:
                     fn += "_"
@@ -1429,6 +1453,11 @@ class Translator:
                 prm.ty, prm.declared = Ty("type"), True
         if self.inferred:
             self.apply_inferred(p)
+        rs = real_stmts(p.body)
+        if rs and not p.jname.endswith("!") and is_expr(rs[-1], "=") and is_sym(A(rs[-1])[0]) \
+                and not is_function_lhs(A(rs[-1])[0]):
+            # a function whose last statement is x = e returns that value
+            A(p.body).append({"h": "return", "a": [A(rs[-1])[0]]})
         add_implicit_return(p.body, top=True)
         rets = [r for r in walk(p.body) if is_expr(r, "return")]
         vals = [A(r)[0] if A(r) else None for r in rets]
@@ -1801,7 +1830,10 @@ class Translator:
                 t = REAL.r(t.rank)
             if t.base == "type":
                 continue
-            decls.append("   " + decl_line(t, v.fname, alloc=t.rank > 0))
+            dl = "   " + decl_line(t, v.fname, alloc=t.rank > 0)
+            if getattr(v, "maybe_nothing", False) and "allocatable" not in dl:
+                dl = dl.replace(" :: ", ", allocatable :: ", 1)       # may be nothing
+            decls.append(dl)
         prefix = ""
         if p.elemental and p.kind == "function" and fam is None:
             prefix = "elemental "
@@ -2242,6 +2274,10 @@ class Translator:
             if not is_last:
                 ctx.emit("return")
             return
+        if is_expr(val, "=") and is_sym(A(val)[0]):
+            # return x = e
+            self.assign(ctx, A(val)[0], A(val)[1])
+            val = A(val)[0]
         if p.kind == "function":
             if p.result_jname and is_sym(val, p.result_jname):
                 if not is_last:
@@ -2487,9 +2523,15 @@ class Translator:
                 ctx.emit(f"if (allocated({v.fname})) deallocate({v.fname})")
             ctx.emit(f"allocate({v.fname}(0))")
             return
+        if is_sym(rhs, "nothing") and is_sym(lhs):
+            v = ctx.var(lhs["s"])
+            if v.role not in ("param", "assoc"):
+                v.maybe_nothing = True
+                ctx.emit(f"if (allocated({v.fname})) deallocate({v.fname})")
+                return
         if is_sym(rhs, "nothing") and is_expr(lhs, ".") and field_access(lhs):
             t = self.expr(ctx, lhs)
-            if t.ty.rank > 0 or t.ty.poly or t.ty.base == "character":
+            if self.may_be_nothing(ctx, lhs, t):
                 ctx.emit(f"if (allocated({t.code})) deallocate({t.code})")
                 return
         # allocation forms
@@ -2979,6 +3021,13 @@ class Translator:
                     prm.callsite = unify(prm.callsite, e.ty)
                 if prm.ty is not None and prm.ty.known and prm.declared:
                     e = convert_to(e, prm.ty)
+                if m.intents.get(prm.jname) == "inout" and not is_simple_designator(e.code) \
+                        and e.ty.known and not getattr(ctx, "no_hoist", 0):
+                    # an argument the callee changes must be a variable: pass
+                    # a temporary holding the value (copy(x) in Julia)
+                    tv = ctx.tmp(e.ty, "arg")
+                    ctx.emit(f"{tv.fname} = {e.code}")
+                    e = E(tv.fname, e.ty)
                 if prm.default is not None:
                     nm = translit(prm.jname)
                     if nm.lower() in FORTRAN_AVOID:
@@ -3583,8 +3632,11 @@ class Translator:
     def broadcast_call(self, ctx, n):
         f = A(n)[0]
         targs = A(A(n)[1]) if is_expr(A(n)[1], "tuple") else [A(n)[1]]
-        call = {"h": "call", "a": [f] + targs}
         name = qname(f)
+        if name in OPS:
+            # (*).(a, b), as @. writes it: an elementwise operator
+            return self.operator(ctx, name, targs, dotted=True)
+        call = {"h": "call", "a": [f] + targs}
         if name in self.procs:
             for m in self.procs[name]:
                 if m.kind == "function" and all(p.ty is None or p.ty.rank == 0 for p in m.params):
@@ -3869,6 +3921,8 @@ class Translator:
             comp = f"{target}%{st.fnames[fj]}"
             if st.ftys.get(fj, UNK).poly and st.ftys[fj].rank == 0:
                 ctx.emit(f"allocate({comp}, source={e.code})")
+            elif self.may_be_nothing(ctx, val, e) and fj in st.optional:
+                ctx.emit(f"if (allocated({e.code})) {comp} = {e.code}")
             else:
                 ctx.emit(f"{comp} = {e.code}")
         if len(pos) < len(st.fields):
@@ -3948,7 +4002,8 @@ class Translator:
             if op == "+":
                 return e
             if op == "!":
-                return E(f".not. {paren(e, P_NOT)}", LOG.r(e.ty.rank), P_NOT)
+                # (.not. .not. x needs parentheses in Fortran)
+                return E(f".not. {paren(e, P_NOT + 0.5)}", LOG.r(e.ty.rank), P_NOT)
             if op == "~":
                 return E(f"not({e.code})", e.ty)
             if op in ("√",):
@@ -4017,11 +4072,30 @@ class Translator:
         if v is not None and v.nothing_default:
             return E(f".not. present({v.fname})", LOG, P_NOT) if neg else E(f"present({v.fname})", LOG)
         oe = self.expr(ctx, other)
-        if (oe.ty.rank > 0 or oe.ty.poly or oe.ty.base == "character") and \
-                not (v is not None and v.role == "param"):
+        if self.may_be_nothing(ctx, other, oe):
             return E(f".not. allocated({oe.code})", LOG, P_NOT) if neg else E(f"allocated({oe.code})", LOG)
         ctx.todo("comparison with nothing")
         return E(".false." if neg else ".true.", LOG)
+
+    def may_be_nothing(self, ctx, n, e):
+        """True if value n (translated as e) is stored as allocatable so that
+        'nothing' is its unallocated state: arrays, polymorphic values and
+        strings, Option{X} fields, and local variables assigned nothing."""
+        v = ctx.vars.get(n["s"]) if is_sym(n) else None
+        if v is not None and v.role == "param":
+            return False
+        if e.ty.rank > 0 or e.ty.poly or e.ty.base == "character":
+            return True
+        if v is not None and getattr(v, "maybe_nothing", False):
+            return True
+        if field_access(n):
+            st = self.struct_of(self.expr(ctx, A(n)[0]).ty)
+            return st is not None and A(n)[1]["q"]["s"] in st.optional
+        return False
+
+    def struct_of(self, t):
+        return next((st for st in self.structs.values() if st.fname == t.dname), None) \
+            if t is not None and t.base == "derived" else None
 
     def binop(self, ctx, op, an, bn, dotted=False):
         r = self.nothing_test(ctx, op, an, bn)
@@ -4706,7 +4780,12 @@ class Translator:
         return self.index(ctx, {"h": "ref", "a": list(pos)})
 
     def f_copy(self, ctx, pos, kw):
-        return self.expr(ctx, pos[0])
+        e = self.expr(ctx, pos[0])
+        if e.ty.rank > 0 and is_simple_designator(e.code):
+            # a new array: in parentheses it is a value, not the variable x, so
+            # it is never passed as an argument that the callee changes
+            return E(f"({e.code})", e.ty)
+        return e
 
     f_deepcopy = f_copy
 
@@ -4853,8 +4932,7 @@ class Translator:
             return E(f".not. present({v.fname})", LOG, P_NOT)
         if pos:
             e = self.expr(ctx, pos[0])
-            if (e.ty.rank > 0 or e.ty.poly or e.ty.base == "character") and \
-                    not (v is not None and v.role == "param"):
+            if self.may_be_nothing(ctx, pos[0], e):
                 return E(f".not. allocated({e.code})", LOG, P_NOT)
         ctx.todo("isnothing: Fortran has no nothing; use allocated() or present()")
         return E(".false.", LOG)
@@ -5223,6 +5301,8 @@ end subroutine {bx}_push""".split("\n")
                 self.n_todo += 1
                 t = REAL
             line = "   " + decl_line(t, fn, alloc=t.rank > 0, component=True)
+            if fj in st.optional and t.rank == 0 and "allocatable" not in line:
+                line = line.replace(" :: ", ", allocatable :: ", 1)   # may be nothing
             dflt = getattr(st, "defaults", {}).get(fj)
             if dflt is not None and t.rank == 0 and not t.poly and t.base != "character":
                 dctx = Ctx(self, None, True)
