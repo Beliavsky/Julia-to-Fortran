@@ -76,6 +76,10 @@ function describe(io::IO, @nospecialize(T))
     elseif T <: Function
         k = "function"
         name = string(nameof(T))
+    elseif T <: AbstractArray && nameof(T) === :Diagonal
+        # a Diagonal matrix (stored by the translation as its diagonal vector)
+        k = "diagonal"
+        name = "Diagonal"
     elseif T <: AbstractArray && nameof(T) in (:SparseMatrixCSC, :SparseVector)
         # a sparse matrix is a struct (sparse_csc), not a dense array
         k = "struct"

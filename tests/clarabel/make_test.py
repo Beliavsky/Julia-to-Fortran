@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""make_test.py -- check translated Clarabel (and QDLDL) code against Julia.
+
+Each test is built as build/clarabel_test/<name>.jl from
+  * header.jl (the few definitions Clarabel's files expect from the rest of
+    the package), for the cone tests,
+  * definitions copied from the Clarabel source (cone structs, math helpers),
+  * include()s of the package files under test,
+  * a driver (driver*.jl) that calls the code on fixed data and prints,
+then run with Julia, translated with julia_to_fortran.py, compiled and run,
+and all printed numbers are compared (as run_tests.py does).
+
+Tests:
+  cone_test    Clarabel's nonnegative and second-order cone operations
+  cone3d_test  Clarabel's exponential and power cone operations
+  qdldl_test   the QDLDL package (sparse LDL' factorization) that Clarabel
+               uses for its KKT systems: factor, solve, update and refactor,
+               dynamic regularization. Its Julia side needs AMD and QDLDL
+               installed: it runs in the environment tests/env (create it
+               with tests/env/setup.jl).
+
+Usage:
+  python tests/clarabel/make_test.py path/to/Clarabel.jl/src
+         [--qdldl-src path/to/QDLDL.jl/src] [--infer] [--only NAME]
+"""
+
+import argparse
+import os
+import re
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent.parent
+sys.path.insert(0, str(ROOT))
+import julia_to_fortran as j2f  # noqa: E402
+import run_tests  # noqa: E402
+
+# each test: header (or none), (source, file, names of top-level definitions
+# to copy), (source, file) to include, the driver, and translator options
+CASES = {
+    "cone_test": dict(
+        header=True,
+        copied=[("clarabel", "cones/cone_types.jl", ["NonnegativeCone", "SecondOrderConeSparseData",
+                                                     "SecondOrderCone"]),
+                ("clarabel", "utils/mathutils.jl", ["logsafe", "dot_shifted", "sumsq",
+                                                    "norm_shifted"])],
+        included=[("clarabel", "cones/coneops_symmetric_common.jl"),
+                  ("clarabel", "cones/coneops_nncone.jl"),
+                  ("clarabel", "cones/coneops_socone.jl")],
+        driver="driver.jl"),
+    "cone3d_test": dict(
+        header=True,
+        copied=[("clarabel", "cones/cone_types.jl", ["ExponentialCone", "PowerCone"]),
+                ("clarabel", "utils/mathutils.jl", ["logsafe", "dot_shifted", "triangular_number",
+                                                    "pack_triu", "cholesky_3x3_explicit_factor!",
+                                                    "cholesky_3x3_explicit_solve!"])],
+        included=[("clarabel", "cones/coneops_nonsymmetric_common.jl"),
+                  ("clarabel", "cones/coneops_expcone.jl"),
+                  ("clarabel", "cones/coneops_powcone.jl")],
+        driver="driver3d.jl"),
+    "qdldl_test": dict(
+        header=False,
+        copied=[],
+        included=[("qdldl", "QDLDL.jl")],
+        driver="driver_qdldl.jl",
+        project="tests/env",
+        # QDLDL orders the matrix with the AMD C library: use the helper instead
+        options={"replace": {"_get_amd_ordering": "j2f_amd"}}),
+}
+
+
+def extract(path, name):
+    """The top-level struct or function definition of name in a Julia file:
+    from its first line to the next line that is just 'end'."""
+    lines = path.read_text(encoding="utf-8").replace("\r\n", "\n").split("\n")
+    pat = re.compile(rf"^(mutable struct|struct|function|@inline function)\s+{re.escape(name)}(?=[\s({{<])")
+    for k, ln in enumerate(lines):
+        if pat.match(ln):
+            out = []
+            for ln2 in lines[k:]:
+                out.append(ln2)
+                if ln2.rstrip() == "end":
+                    return "\n".join(out)
+    raise SystemExit(f"definition of {name} not found in {path}")
+
+
+def build(srcs, out_dir, name, case):
+    parts = [(HERE / "header.jl").read_text(encoding="utf-8")] if case["header"] else []
+    for which, rel, names in case["copied"]:
+        parts.append(f"# ---- copied from {which} {rel}")
+        parts.extend(extract(srcs[which] / rel, n) for n in names)
+    parts.append("# ---- the package code under test")
+    for which, rel in case["included"]:
+        parts.append(f'include("{(srcs[which] / rel).as_posix()}")')
+    parts.append((HERE / case["driver"]).read_text(encoding="utf-8"))
+    out_dir.mkdir(parents=True, exist_ok=True)
+    jl = out_dir / f"{name}.jl"
+    jl.write_text("\n\n".join(parts) + "\n", encoding="utf-8")
+    return jl
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("src", help="the src folder of Clarabel.jl")
+    ap.add_argument("--qdldl-src", help="the src folder of QDLDL.jl (for qdldl_test)")
+    ap.add_argument("--infer", action="store_true", help="also test with --infer")
+    ap.add_argument("--only", choices=sorted(CASES), help="run one test only")
+    ap.add_argument("--fc", default="gfortran")
+    args = ap.parse_args()
+    julia = j2f.find_julia(None)
+    build_dir = ROOT / "build"
+    srcs = {"clarabel": Path(args.src)}
+    if args.qdldl_src:
+        srcs["qdldl"] = Path(args.qdldl_src)
+    ok_all = True
+    for name, case in CASES.items():
+        if args.only and name != args.only:
+            continue
+        if any(which not in srcs for which, _ in case["included"]):
+            print(f"SKIP {name}: give --qdldl-src")
+            continue
+        jl = build(srcs, build_dir / "clarabel_test", name, case)
+        old = os.environ.get("JULIA_PROJECT")
+        if case.get("project"):
+            os.environ["JULIA_PROJECT"] = str(ROOT / case["project"])
+        try:
+            for infer in ([False, True] if args.infer else [False]):
+                ok, msg = run_tests.run_one(jl, julia, args.fc, build_dir, infer,
+                                            options=case.get("options"))
+                ok_all &= ok
+                print(f"{'PASS' if ok else 'FAIL'} {name}{' (--infer)' if infer else ''}: {msg}")
+        finally:
+            if old is None:
+                os.environ.pop("JULIA_PROJECT", None)
+            else:
+                os.environ["JULIA_PROJECT"] = old
+    return 0 if ok_all else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -37,6 +37,7 @@ that can be compiled and run.
 | `--only GLOB`, `--exclude GLOB` | translate only / skip included files matching GLOB (relative to the main file's folder, or a file name). A file not matching `--only` is still followed for its own `include`s. |
 | `--split DIR` | write one Fortran file per Julia file: a module with the types, constants, helpers and interfaces of all procedures, plus a submodule per Julia file with its procedure bodies (and `main.f90`). Files that call each other then need no circular `use`. |
 | `--infer [SCRIPT]` | run SCRIPT (default: the source itself) in Julia and use the concrete types Julia inferred for the methods it called (see below). **This executes the code.** |
+| `--replace NAME=PROC` | call the Fortran procedure PROC wherever the Julia function NAME is called, and do not translate NAME (for example `--replace _get_amd_ordering=j2f_amd` for QDLDL, whose AMD ordering is a C library) |
 | `--real-kind single\|double\|quad` | kind of `real(dp)`; Julia's `Float64` is `double` |
 | `--debug` | stop at the first internal error instead of writing a TODO |
 
@@ -171,13 +172,16 @@ python julia_to_fortran.py examples/infer/infer_lib.jl --infer examples/infer/in
   Julia, translates it, compiles it with gfortran (`-std=f2018 -fcheck=all`),
   runs it, and compares all numbers printed by the two programs; `--infer`
   and `--split` also test those modes.
-* `tests/cones/make_cone_test.py path/to/Clarabel.jl/src [--infer]`: checks
-  translated Clarabel code numerically. It builds two tests from Clarabel's
-  own cone operation files (nonnegative and second-order cones; exponential
-  and power cones), plus the few definitions they need, runs them in Julia,
-  translates, compiles and runs the Fortran, and compares every printed
-  number. Clarabel's source is read from your copy; it
-  is not part of this repository.
+* `tests/clarabel/make_test.py path/to/Clarabel.jl/src [--qdldl-src
+  path/to/QDLDL.jl/src] [--infer]`: checks translated Clarabel code
+  numerically. It builds tests from Clarabel's own cone operation files
+  (nonnegative and second-order cones; exponential and power cones) and from
+  the QDLDL package that Clarabel factors its KKT systems with, runs them in
+  Julia, translates, compiles and runs the Fortran, and compares every
+  printed number. The package sources are read from your copies; they are not
+  part of this repository. The QDLDL test runs Julia in the environment
+  `tests/env` (create it with `julia tests/env/setup.jl`; it uses the AMD and
+  QDLDL packages already installed with Clarabel).
 * `proc_errors.py file.f90`: compiles a translation with
   `gfortran -fsyntax-only` and lists each procedure with its number of
   compile errors and TODO marks, to show where manual work is needed.
@@ -195,8 +199,10 @@ python julia_to_fortran.py examples/infer/infer_lib.jl --infer examples/infer/in
   manual work.
 * Clarabel.jl's cone operations for the nonnegative, second-order,
   exponential and power cones (`update_scaling!`, `step_length`,
-  `compute_barrier`, `mul_Hs!`, ...) translate and give the same results as
-  Julia (`tests/cones`).
+  `compute_barrier`, `mul_Hs!`, ...) and the QDLDL package's sparse LDL'
+  factorization (factor, solve, update and refactor, dynamic regularization)
+  translate and give the same results as Julia (`tests/clarabel`). QDLDL's
+  AMD ordering is replaced by `j2f_amd`, a plain minimum-degree ordering.
 * Clarabel.jl as a whole, without the MathOptInterface, JSON, Python and
   printing files and with `--infer` (driver: `examples/infer/clarabel_driver.jl`):
   about 710 procedures, of which about 500 compile with no errors and about

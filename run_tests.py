@@ -51,7 +51,9 @@ def same(a, b, rtol=1e-9, atol=1e-12):
     return abs(a - b) <= atol + rtol * max(abs(a), abs(b))
 
 
-def run_one(jl, julia, fc, build, infer=False, split=False):
+def run_one(jl, julia, fc, build, infer=False, split=False, options=None):
+    """Run jl in Julia, translate, compile, run and compare. options are
+    translator attributes to set (e.g. {'replace': {...}})."""
     name = jl.stem + ("_inferred" if infer else "") + ("_split" if split else "")
     r = subprocess.run([julia, "--startup-file=no", "--history-file=no", str(jl)],
                        capture_output=True, text=True, encoding="utf-8")
@@ -60,8 +62,10 @@ def run_one(jl, julia, fc, build, infer=False, split=False):
     jout = r.stdout
     tr = j2f.Translator(julia, jl)
     tr.split = split
+    for k, v in (options or {}).items():
+        setattr(tr, k, v)
     if infer:
-        tr.inferred = j2f.infer_types(julia, jl)
+        tr.infer_script = jl
     code = tr.translate()
     if split:
         d = build / name

@@ -707,6 +707,110 @@ subroutine j2f_dropzeros(a)
 end subroutine j2f_dropzeros
 """, deps=["sparse"])
 
+helper("j2f_invperm", """
+pure function j2f_invperm(p) result(q)
+   ! Julia invperm(p): the inverse permutation
+   integer, intent(in) :: p(:)
+   integer :: q(size(p))
+   integer :: i
+   do i = 1, size(p)
+      q(p(i)) = i
+   end do
+end function j2f_invperm
+""")
+
+helper("j2f_isperm", """
+pure function j2f_isperm(p) result(ok)
+   ! Julia isperm(p): true if p is a permutation of 1:size(p)
+   integer, intent(in) :: p(:)
+   logical :: ok
+   logical :: seen(size(p))
+   integer :: i
+   seen = .false.
+   ok = .true.
+   do i = 1, size(p)
+      if (p(i) < 1 .or. p(i) > size(p)) then
+         ok = .false.
+         return
+      end if
+      if (seen(p(i))) then
+         ok = .false.
+         return
+      end if
+      seen(p(i)) = .true.
+   end do
+end function j2f_isperm
+""")
+
+helper("j2f_sparse_istriu", """
+pure function j2f_sparse_istriu(a) result(ok)
+   ! Julia istriu(A) for a sparse matrix: no stored entry below the diagonal
+   type(sparse_csc), intent(in) :: a
+   logical :: ok
+   integer :: j, p
+   ok = .true.
+   do j = 1, a%n
+      do p = a%colptr(j), a%colptr(j+1) - 1
+         if (a%rowval(p) > j) then
+            ok = .false.
+            return
+         end if
+      end do
+   end do
+end function j2f_sparse_istriu
+""", deps=["sparse"])
+
+helper("j2f_amd", """
+function j2f_amd(a, dense_scale) result(p)
+   ! A fill-reducing ordering of the symmetric matrix whose upper (or lower)
+   ! triangle a holds: plain minimum degree, used in place of the AMD library
+   ! (approximate minimum degree) that Julia's QDLDL calls. The orderings differ,
+   ! but any ordering gives the same solution up to rounding. It keeps a dense
+   ! n x n adjacency matrix, so for large problems call SuiteSparse AMD instead.
+   type(sparse_csc), intent(in) :: a
+   real(dp), intent(in), optional :: dense_scale
+   integer :: p(a%n)
+   logical, allocatable :: adj(:,:), done(:)
+   integer :: n, i, j, k, best, bestdeg, deg, u, v
+   integer, allocatable :: nb(:)
+   n = a%n
+   allocate(adj(n, n), done(n))
+   adj = .false.
+   done = .false.
+   do j = 1, n
+      do k = a%colptr(j), a%colptr(j+1) - 1
+         i = a%rowval(k)
+         if (i /= j) then
+            adj(i, j) = .true.
+            adj(j, i) = .true.
+         end if
+      end do
+   end do
+   do k = 1, n
+      best = 0
+      bestdeg = huge(0)
+      do i = 1, n
+         if (done(i)) cycle
+         deg = count(adj(:, i) .and. .not. done)
+         if (deg < bestdeg) then
+            best = i
+            bestdeg = deg
+         end if
+      end do
+      p(k) = best
+      done(best) = .true.
+      ! eliminating best connects its remaining neighbours to each other
+      nb = pack([(i, i = 1, n)], adj(:, best) .and. .not. done)
+      do u = 1, size(nb)
+         do v = 1, size(nb)
+            if (u /= v) adj(nb(u), nb(v)) = .true.
+         end do
+      end do
+   end do
+   if (present(dense_scale)) continue
+end function j2f_amd
+""", deps=["sparse"])
+
 helper("j2f_spmv", """
 function j2f_spmv(a, x) result(y)
    ! Julia A*x for a sparse matrix

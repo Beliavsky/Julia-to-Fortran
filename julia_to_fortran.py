@@ -429,6 +429,12 @@ MAT_NAMES = {"Matrix", "AbstractMatrix", "DenseMatrix", "StridedMatrix", "Symmet
 ARR_NAMES = {"Array", "AbstractArray", "DenseArray", "StridedArray"}
 RANGE_TYPES = {"UnitRange", "AbstractUnitRange", "OneTo"}
 
+# result types of helpers that can stand in for Julia functions (--replace)
+REPLACE_TYPES = {"j2f_amd": Ty("integer", 1)}
+
+# a Diagonal matrix is stored as its diagonal vector, tagged with this dname
+DIAGONAL = Ty("real", 1, "diagonal")
+
 REAL_KINDS = {"double": "kind(1.0d0)", "single": "kind(1.0)", "quad": "selected_real_kind(33)"}
 
 UNIT_RANGE_TYPE = """\
@@ -790,6 +796,7 @@ class Translator:
         self.ifaces = {}         # abstract interface name -> internal Proc it describes
         self.infer_script = None  # --infer: script to run for Julia's inferred types
         self.split = False       # --split: submodules, one per Julia file
+        self.replace = {}        # --replace: Julia function name -> Fortran procedure
         self.real_kind = "double"
         self.enums = {}          # enum type name -> [value names]
         self.consts = {}         # julia name -> (fname, node, file, line)
@@ -1049,6 +1056,14 @@ class Translator:
         if body is None:
             self.items.append(("comment", "Julia: " + self.source_line(file, line), file, line))
             return
+        sig0 = sig
+        while is_expr(sig0, "where", "::"):
+            sig0 = A(sig0)[0]
+        if is_expr(sig0, "call") and qname(A(sig0)[0]) in self.replace:
+            nm = qname(A(sig0)[0])
+            self.items.append(("comment", f"Julia {nm} is replaced by {self.replace[nm]} "
+                               f"(--replace)", file, line))
+            return
         where = {}
         ret_note = None
         while is_expr(sig, "where", "::"):
@@ -1066,6 +1081,10 @@ class Translator:
         if name is None or (is_expr(fn, ".") and qname(fn) != name) or is_expr(fn, "::"):
             self.items.append(("todo", "method on a qualified name or callable object: "
                                + self.source_line(file, line), file, line))
+            return
+        if is_expr(fn, ".") and name in OPS:
+            self.items.append(("comment", f"Julia method of the operator {jstr(fn)}: not "
+                               f"translated (operators are translated directly)", file, line))
             return
         if is_expr(fn, "."):
             self.items.append(("comment", f"Julia method of {jstr(fn)}: used only for "
@@ -1292,6 +1311,8 @@ class Translator:
                 return None
             if base == "Type":
                 return Ty("type")
+            if base == "Diagonal":
+                return DIAGONAL
             if base in ("Ref", "RefValue") and targs:
                 return self.type_of_typenode(targs[0], where)
             if base in self.structs:
@@ -1474,6 +1495,8 @@ class Translator:
             return CPLX
         if k == "string":
             return STR
+        if k == "diagonal":
+            return DIAGONAL
         if k == "array":
             el = self.ty_from_info(d.get("elem"))
             if el is None or el.rank:
@@ -1526,6 +1549,12 @@ class Translator:
             if prm.declared and prm.ty is not None and prm.ty.base != "type":
                 continue
             tys = [self.ty_from_info(a[1]) for e in entries for a in e["args"] if a[0] == prm.jname]
+            numeric = {t.base for t in tys if t is not None and t.base in ("real", "integer", "logical")}
+            if len(numeric) > 1:
+                # specializations for several element types (permute!(x, ...)
+                # with Float64 and with Int vectors): leave the argument
+                # untyped, so that one procedure is made per call-site type
+                continue
             t = best(tys)
             if t is not None:
                 prm.ty, prm.declared = t, True
@@ -1595,6 +1624,9 @@ class Translator:
             # (anonymous functions passed as values add procedures as they are met)
             all_procs = [p for ms in self.procs.values() for p in ms]
             for p in all_procs:
+                # call signatures count only from the last round (earlier
+                # rounds see provisional types)
+                p.callsigs = set()
                 for prm in p.params:
                     if prm.callsite is not None:
                         prm.callsite_prev = prm.callsite
@@ -1608,6 +1640,51 @@ class Translator:
                 self.safe(self.gen_proc, p, False)
             self.safe(self.gen_main, False)
             self.setup_families()
+        if not getattr(self, "specialized", False) and self.specialize():
+            # a generic function was called with arguments of different
+            # element types: analyze again with one procedure per type
+            self.specialized = True
+            self.families = {}
+            self.analyze()
+
+    def specialize(self):
+        """Clone procedures whose untyped arguments receive different element
+        types at different calls (QDLDL's permute!(x, b, p) with real and with
+        integer vectors): one clone per combination, under a generic name."""
+        changed = False
+        for name, ms in list(self.procs.items()):
+            new = []
+            for m in ms:
+                sigs = [sg for sg in getattr(m, "callsigs", set()) if sg]
+                bases = {}
+                for sg in sigs:
+                    for k, b, r in sg:
+                        bases.setdefault((k, r), set()).add(b)
+                conflict = {k for (k, r), bs in bases.items() if len(bs) > 1}
+                if not conflict or m.family is not None or m.ctor_of is not None:
+                    new.append(m)
+                    continue
+                variants = sorted({tuple(t for t in sg if t[0] in conflict) for sg in sigs
+                                   if conflict <= {t[0] for t in sg}})
+                clones = []
+                for var in variants:
+                    c = copy.copy(m)
+                    c.params = [copy.copy(q) for q in m.params]
+                    ps = [q for q in c.params if not q.keyword]
+                    for k, b, r in var:
+                        ps[k].ty, ps[k].declared = Ty(b, r), True
+                        ps[k].callsite = ps[k].callsite_prev = None
+                    c.local_tys, c.intents, c.callsigs = {}, {}, set()
+                    c.generic, c.sig, c.ret_ty, c.out_tys = None, None, UNK, []
+                    clones.append(c)
+                new.extend(clones)
+                # the clones take the original's place among the items
+                k = next(i for i, it in enumerate(self.items) if it[0] == "proc" and it[1] is m)
+                file, line = self.items[k][2], self.items[k][3]
+                self.items[k:k + 1] = [("proc", c, file, line) for c in clones]
+                changed = True
+            self.procs[name] = new
+        return changed
 
     def safe(self, f, *args):
         try:
@@ -1690,6 +1767,23 @@ class Translator:
             if fam.stub:
                 owners[fam.root].bindings.append((fam.binding, fam.stub))
 
+    def passed_type(self, body, name):
+        """The declared type of the procedure argument that variable name is
+        passed to, if it is passed directly to a package procedure."""
+        for x in walk(body):
+            cn = call_name(x)
+            if cn not in self.procs:
+                continue
+            pos, _ = split_call_args(x)
+            for k, a in enumerate(pos):
+                if is_sym(a, name):
+                    for m in self.procs[cn]:
+                        ps = [q for q in m.params if not q.keyword]
+                        if k < len(ps) and ps[k].declared and ps[k].ty is not None \
+                                and ps[k].ty.known and ps[k].ty.base != "function":
+                            return ps[k].ty
+        return None
+
     def struct_from_fields(self, body, name):
         """The one struct that has every field accessed on variable name, if any."""
         fields = {A(x)[1]["q"]["s"] for x in walk(body)
@@ -1751,8 +1845,10 @@ class Translator:
             v = ctx.var(prm.jname, t if t is not None else UNK, role="param")
             if prm.default is not None or prm.keyword:
                 v.optional = True
-            if is_sym(prm.default, "nothing"):
+            if is_sym(prm.default, "nothing") or (prm.default is None and not prm.keyword
+                                                   and compared_with_nothing(p.body, prm.jname)):
                 v.nothing_default = True
+                v.optional = True
             if fam is not None:
                 if k == 0:
                     # passed-object dummy: class(<its own type>)
@@ -1780,6 +1876,10 @@ class Translator:
                     v.ty = INT
                 elif prm.default is not None and not is_sym(prm.default, "nothing"):
                     v.ty = self.expr(ctx, prm.default).ty
+                else:
+                    t = self.passed_type(p.body, prm.jname)
+                    if t is not None:
+                        v.ty = t
         # out variables
         if p.kind == "subroutine" and p.n_out:
             for k, nm in enumerate(p.out_names):
@@ -1788,6 +1888,8 @@ class Translator:
                 else:
                     ctx.vars[f"#out{k}"] = Var(f"#out{k}", ctx.unique(f"out{k + 1}"), UNK, "out")
                     ctx.order.append(f"#out{k}")
+            p.out_fnames = [ctx.vars[nm].fname if nm is not None else ctx.vars[f"#out{k}"].fname
+                            for k, nm in enumerate(p.out_names)]
         if p.kind == "function":
             if p.result_jname:
                 ctx.var(p.result_jname, UNK, role="result")
@@ -1907,6 +2009,8 @@ class Translator:
                 intent = "in"
             alloc = prm.jname in p.grown
             dl = "   " + decl_line(ty, dname, intent=intent, optional=optional, dummy=True, alloc=alloc)
+            if getattr(v, "target", False):
+                dl = dl.replace(" :: ", ", target :: ", 1)      # a pointer may point to it
             decls.append(dl)
             sig.append(dl)
             if local_copy:
@@ -1959,6 +2063,10 @@ class Translator:
             dl = "   " + decl_line(t, v.fname, alloc=t.rank > 0)
             if getattr(v, "maybe_nothing", False) and "allocatable" not in dl:
                 dl = dl.replace(" :: ", ", allocatable :: ", 1)       # may be nothing
+            if getattr(v, "pointer", False):
+                dl = dl.replace(", allocatable", "").replace(" :: ", ", pointer :: ", 1)
+            elif getattr(v, "target", False):
+                dl = dl.replace(" :: ", ", target :: ", 1)
             decls.append(dl)
         prefix = ""
         if p.elemental and p.kind == "function" and fam is None:
@@ -2048,6 +2156,8 @@ class Translator:
                 v = ctx.var(name, sel.ty.mono() if not sel.ty.poly else sel.ty, role="assoc")
                 v.role = "assoc"
                 v.ty = sel.ty
+                v.assoc_code = sel.code
+                v.assoc_node = alias_source(s)
                 ctx.emit(f"associate ({v.fname} => {sel.code})")
                 ctx.ind += 1
                 self.stmt_list(ctx, stmts[k + 1:], last)
@@ -2068,7 +2178,7 @@ class Translator:
             s = rest[-1]
             if views and is_expr(s, "=") and is_expr(A(s)[1], "ref"):
                 s = {"h": "=", "a": [A(s)[0], {"h": "macrocall", "a": [{"s": "@view"}, A(s)[1]]}]}
-        if not is_expr(s, "=") or not is_sym(A(s)[0]) or ctx.proc is None:
+        if not is_expr(s, "=") or not is_sym(A(s)[0]) or ctx.proc is None or s.get("synth"):
             return None
         name, rhs = A(s)[0]["s"], A(s)[1]
         v = ctx.vars.get(name)
@@ -2674,6 +2784,12 @@ class Translator:
                 return
             if self.box_array_assign(ctx, lhs, rhs):
                 return
+        if is_sym(lhs) and is_expr(rhs, "if") and not broadcast and self.pointer_alias(ctx, lhs, rhs):
+            return
+        if is_expr(rhs, "if") and not broadcast and any(
+                is_sym(b, "nothing") or is_expr(b, "call") for b in A(rhs)[1:]):
+            self.stmt_(ctx, ternary_to_if(lhs, rhs))
+            return
         if is_expr(rhs, "if") and not broadcast:
             target = self.lhs(ctx, lhs, None)
             if target is not None:
@@ -2787,7 +2903,22 @@ class Translator:
                     else:
                         outs.append(self.lhs(ctx, t, oty).code)
                 callee, args, m = self.proc_call(ctx, cn, pos, kw, arg_es)
+                # an output that is also an input (A, p = f(A)) gets a temporary:
+                # Fortran forbids passing one variable to both
+                after = []
+                for k, o in enumerate(outs):
+                    if any(o == a or a.endswith("=" + o) for a in args):
+                        oty = m.out_tys[k] if k < len(m.out_tys) else UNK
+                        tv = ctx.tmp(oty, "out")
+                        after.append(f"{o} = {tv.fname}")
+                        outs[k] = tv.fname
+                names = getattr(m, "out_fnames", None)
+                if names and len(names) == len(outs):
+                    # by keyword: the callee may have optional arguments before them
+                    outs = [f"{nm}={o}" for nm, o in zip(names, outs)]
                 ctx.emit(wrap_call(f"call {callee}", args + outs))
+                for ln in after:
+                    ctx.emit(ln)
                 return
             ctx.todo(f"{cn} does not return {len(targets)} values")
         if is_expr(rhs, "tuple") and len(A(rhs)) == len(targets):
@@ -2887,6 +3018,61 @@ class Translator:
 
     def int_like_codes(self):
         return set()
+
+    def alias_value(self, ctx, n):
+        """The array variable an expression stands for, if it is one: a
+        variable or field, or f!(y, ...) of a mutating function that returns
+        its argument y. (call to make first or None, value node) or None."""
+        if is_expr(n, "block"):
+            rs = real_stmts(n)
+            if len(rs) != 1:
+                return None
+            n = rs[0]
+        if is_sym(n) or field_access(n):
+            return None, n
+        cn = call_name(n)
+        if cn in self.procs:
+            pos, _ = split_call_args(n)
+            ms = self.procs[cn]
+            if all(m.kind == "subroutine" and m.ret_param is not None for m in ms):
+                k = ms[0].ret_param
+                if k < len(pos) and (is_sym(pos[k]) or field_access(pos[k])):
+                    return n, pos[k]
+        return None
+
+    def pointer_alias(self, ctx, lhs, rhs):
+        """x = c ? a : f!(y, ...): in Julia x is then the array a or y itself,
+        which one depending on c; translate x as a pointer to it (the arrays
+        it may point to get the target attribute)."""
+        a = A(rhs)
+        if len(a) != 3 or ctx.proc is None or ctx.proc.body is None:
+            return False
+        name = lhs["s"]
+        v0 = ctx.lookup(name)
+        if (v0 is not None and v0.role != "local") or assignment_count(ctx.proc.body, name) != 1:
+            return False
+        branches = [self.alias_value(ctx, a[1]), self.alias_value(ctx, a[2])]
+        if None in branches:
+            return False
+        es = [self.expr(ctx, val) for _, val in branches]
+        if not all(e.ty.rank >= 1 and is_simple_designator(e.code) for e in es):
+            return False
+        v = ctx.var(name, es[0].ty)
+        v.pointer = True
+        c = self.cond(ctx, a[0])
+        for k, (call, val) in enumerate(branches):
+            ctx.emit(f"if ({c}) then" if k == 0 else "else")
+            ctx.ind += 1
+            if call is not None:
+                self.call_stmt(ctx, call)
+            ctx.emit(f"{v.fname} => {self.expr(ctx, val).code}")
+            base, _ = lhs_base(val)
+            tv = ctx.lookup(base) if base else None
+            if tv is not None:
+                tv.target = True
+            ctx.ind -= 1
+        ctx.emit("end if")
+        return True
 
     def typed_vect(self, ctx, n):
         """Julia parses T[a, b] as indexing; return it as a typed_vect node if
@@ -3149,6 +3335,14 @@ class Translator:
             arg_es = [self.expr(ctx, a) for a in pos]
         out = []
         prms = [p for p in m.params if not p.keyword] if m else []
+        if m is not None and m.family is None and not getattr(m, "internal", False):
+            # the element types this call passes to untyped arguments (to
+            # specialize a generic Julia function used with several types)
+            sig = tuple((k, e.ty.base, e.ty.rank) for k, (prm, e) in enumerate(zip(prms, arg_es))
+                        if not prm.declared and e.ty.base in ("real", "integer", "logical"))
+            if not hasattr(m, "callsigs"):
+                m.callsigs = set()
+            m.callsigs.add(sig)
         for k, e in enumerate(arg_es):
             if k < len(prms):
                 prm = prms[k]
@@ -3542,6 +3736,8 @@ class Translator:
             code = f"j2f_cholesky({a.code})"
             return E(code if f == "L" else f"transpose({code})", REAL.r(2))
         base = self.expr(ctx, A(n)[0])
+        if base.ty.dname == "diagonal" and f == "diag":
+            return E(base.code, REAL.r(1))          # D.diag: the stored vector
         if base.ty.base == "derived":
             if base.ty.dname == "sparse_csc":
                 tys = {"m": INT, "n": INT, "colptr": INT.r(1), "rowval": INT.r(1), "nzval": REAL.r(1)}
@@ -3820,6 +4016,12 @@ class Translator:
                 name = "new"
             elif base == "Ref":
                 return self.expr(ctx, pos[0]) if pos else E("j2f_todo_ref", UNK)
+            elif base == "SparseMatrixCSC" and pos:
+                r = self.f_SparseMatrixCSC(ctx, pos, kw)
+                if r is not None:
+                    return r
+                ctx.todo(f"parametric constructor {jstr(fn)}")
+                return E("j2f_todo_ctor", UNK)
             elif base in VEC_NAMES | MAT_NAMES and pos:
                 # SVector{3,T}(x), Vector{Float64}(x): a conversion or copy
                 if len(pos) == 1:
@@ -3843,6 +4045,13 @@ class Translator:
             e = self.expr(ctx, pos[0])
             if e.ty.rank >= 1:
                 return e
+        if name in self.replace:
+            # --replace: a Fortran procedure stands in for this Julia function
+            proc = self.replace[name]
+            if proc in j2f_helpers.HELPERS:
+                self.helpers.add(proc)
+            es = [self.expr(ctx, a) for a in pos]
+            return E(f"{proc}({', '.join(e.code for e in es)})", REPLACE_TYPES.get(proc, UNK))
         if name in ctx.lambdas and is_sym(fn):
             return self.inline_call(ctx, name, pos)
         if is_sym(fn) and self.find_local_function(ctx, name) is not None:
@@ -4268,6 +4477,12 @@ class Translator:
         if a.ty.base == "character" or b.ty.base == "character":
             # Julia's * on strings concatenates
             return E(f"{paren(a, P_CAT)} // {paren(b, P_CAT + 0.5)}", STR, P_CAT)
+        if a.ty.dname == "diagonal" and b.ty.rank >= 1:
+            # Diagonal(d) * x = d .* x
+            if b.ty.rank == 1:
+                return E(f"{paren(a, P_MUL)} * {paren(b, P_MUL + 0.5)}", promote(a.ty.mono(), b.ty), P_MUL)
+            return E(f"spread({a.code}, 2, size({b.code}, 2)) * {paren(b, P_MUL + 0.5)}",
+                     promote(REAL, b.ty), P_MUL)
         if a.ty.dname == "sparse_csc" and b.ty.rank == 1:
             h = "j2f_spmv_t" if a_adj else "j2f_spmv"
             self.helpers.add(h)
@@ -4303,6 +4518,8 @@ class Translator:
             return E(f".not. present({v.fname})", LOG, P_NOT) if neg else E(f"present({v.fname})", LOG)
         oe = self.expr(ctx, other)
         if self.may_be_nothing(ctx, other, oe):
+            if v is not None and getattr(v, "assoc_code", None):
+                oe = E(v.assoc_code, oe.ty)     # an alias: test what it stands for
             return E(f".not. allocated({oe.code})", LOG, P_NOT) if neg else E(f"allocated({oe.code})", LOG)
         ctx.todo("comparison with nothing")
         return E(".false." if neg else ".true.", LOG)
@@ -4313,11 +4530,17 @@ class Translator:
         strings, Option{X} fields, and local variables assigned nothing."""
         v = ctx.vars.get(n["s"]) if is_sym(n) else None
         if v is not None and v.role == "param":
-            return False
+            # the local copy of an optional array argument is allocatable
+            return v.optional and not v.nothing_default and e.ty.rank > 0
         if e.ty.rank > 0 or e.ty.poly or e.ty.base == "character":
             return True
         if v is not None and getattr(v, "maybe_nothing", False):
             return True
+        if v is not None and getattr(v, "assoc_code", None):
+            # an alias of a field: as that field
+            src = getattr(v, "assoc_node", None)
+            if src is not None:
+                return self.may_be_nothing(ctx, src, e)
         if field_access(n):
             st = self.struct_of(self.expr(ctx, A(n)[0]).ty)
             return st is not None and A(n)[1]["q"]["s"] in st.optional
@@ -4345,6 +4568,8 @@ class Translator:
                 a, b = as_real(a), as_real(b)
             t = promote(a.ty, b.ty)
             return E(f"{paren(a, P_MUL)} / {paren(b, P_MUL + 0.5)}", t, P_MUL)
+        if op == "\\" and a.ty.dname == "diagonal":
+            return E(f"{paren(b, P_MUL)} / {paren(a, P_MUL + 0.5)}", promote(REAL, b.ty), P_MUL)
         if op == "\\":
             if a.ty.rank == 2 and b.ty.rank == 1:
                 self.helpers.add("j2f_solve")
@@ -4684,6 +4909,8 @@ class Translator:
 
     def f_inv(self, ctx, pos, kw):
         e = self.expr(ctx, pos[0])
+        if e.ty.dname == "diagonal":
+            return E(f"1.0_dp / {paren(e, P_MUL + 0.5)}", DIAGONAL, P_MUL)
         if e.ty.rank == 2:
             self.helpers.add("j2f_inv")
             return E(f"j2f_inv({e.code})", REAL.r(2))
@@ -4709,13 +4936,40 @@ class Translator:
         return self.helper_call("j2f_diag", f"j2f_diag({e.code})", REAL.r(1))
 
     def f_Diagonal(self, ctx, pos, kw):
+        """Diagonal(v): stored as the vector v (its diagonal); products,
+        solves and inv work on the vector, Matrix/vec expand it."""
         e = self.expr(ctx, pos[0])
         if e.ty.rank == 2:
-            self.helpers.add("j2f_diag")
-            return self.helper_call("j2f_diagm", f"j2f_diagm(j2f_diag({e.code}))", REAL.r(2))
+            return self.helper_call("j2f_diag", f"j2f_diag({e.code})", DIAGONAL)
+        return E(as_real(e).code, DIAGONAL, as_real(e).prec)
+
+    def f_diagm(self, ctx, pos, kw):
+        e = self.expr(ctx, pos[0])
         return self.helper_call("j2f_diagm", f"j2f_diagm({as_real(e).code})", REAL.r(2))
 
-    f_diagm = f_Diagonal
+    def dense_of(self, e):
+        """A Diagonal (stored as its diagonal) as a dense matrix."""
+        if e.ty.dname == "diagonal":
+            self.helpers.add("j2f_diagm")
+            return E(f"j2f_diagm({e.code})", REAL.r(2))
+        return e
+
+    def f_invperm(self, ctx, pos, kw):
+        e = self.expr(ctx, pos[0])
+        return self.helper_call("j2f_invperm", f"j2f_invperm({e.code})", INT.r(1))
+
+    def f_isperm(self, ctx, pos, kw):
+        e = self.expr(ctx, pos[0])
+        return self.helper_call("j2f_isperm", f"j2f_isperm({e.code})", LOG)
+
+    def f_istriu(self, ctx, pos, kw):
+        e = self.expr(ctx, pos[0])
+        if e.ty.dname == "sparse_csc":
+            return self.helper_call("j2f_sparse_istriu", f"j2f_sparse_istriu({e.code})", LOG)
+        if e.ty.rank == 2:
+            self.helpers.add("j2f_triu")
+            return E(f"all({e.code} == j2f_triu({as_real(e).code}, 0))", LOG)
+        return None
 
     def f_kron(self, ctx, pos, kw):
         a, b = self.expr(ctx, pos[0]), self.expr(ctx, pos[1])
@@ -4737,7 +4991,7 @@ class Translator:
             e = self.expr(ctx, pos[0])
             if e.ty.dname == "sparse_csc":
                 return self.helper_call("j2f_sparse_dense", f"j2f_sparse_dense({e.code})", REAL.r(2))
-            return e
+            return self.dense_of(e)
         return None
 
     def is_identity(self, n):
@@ -5023,7 +5277,7 @@ class Translator:
     f_deepcopy = f_copy
 
     def f_vec(self, ctx, pos, kw):
-        e = self.expr(ctx, pos[0])
+        e = self.dense_of(self.expr(ctx, pos[0]))
         if e.ty.rank <= 1:
             return e
         return E(f"reshape({e.code}, [size({e.code})])", e.ty.r(1))
@@ -5431,6 +5685,8 @@ class Translator:
                 continue
             body = [ln for ln in lines if not ln.lstrip().startswith("!")]
             if any(re.match(r"\s*(print|write|read|open|close|stop|go\s*to)\b", ln, re.I) for ln in body):
+                continue
+            if any(", pointer ::" in ln or ", target ::" in ln for ln in body):
                 continue
             cands[p.fname.lower()] = (k, p, body)
         impure = {h.lower() for h in self.helpers
@@ -6033,6 +6289,46 @@ def mutation_info(body, tr):
     return mutated, rebound, grown
 
 
+def alias_source(s):
+    """The aliased value of an alias statement y = x / view(x, ...) / @view."""
+    while is_expr(s, "macrocall"):
+        rest = [a for a in A(s)[1:] if not is_line(a)]
+        s = rest[-1] if rest else s
+    if not is_expr(s, "="):
+        return None
+    rhs = A(s)[1]
+    return rhs if (is_sym(rhs) or field_access(rhs)) else None
+
+
+def compared_with_nothing(body, name):
+    """True if the body tests name === nothing (or !==, ==, !=, isnothing)."""
+    for x in walk(body):
+        if is_expr(x, "call") and call_name(x) in ("===", "!==", "==", "!=", "≠") and len(A(x)) == 3:
+            a, b = A(x)[1], A(x)[2]
+            if (is_sym(a, name) and is_sym(b, "nothing")) or (is_sym(b, name) and is_sym(a, "nothing")):
+                return True
+        if call_name(x) == "isnothing" and len(A(x)) == 2 and is_sym(A(x)[1], name):
+            return True
+        if is_expr(x, "comparison"):
+            items = A(x)
+            if any(is_sym(t, name) for t in items) and any(is_sym(t, "nothing") for t in items):
+                return True
+    return False
+
+
+def ternary_to_if(lhs, n):
+    """x = c ? a : b  ->  if c; x = a; else; x = b; end (nested ternaries too)."""
+    a = A(n)
+    out = [a[0], {"h": "block", "a": [{"h": "=", "a": [lhs, a[1]], "synth": True}]}]
+    if len(a) > 2:
+        e = a[2]
+        if is_expr(e, "if", "elseif"):
+            out.append(ternary_to_if(lhs, e) if is_expr(e, "if") else e)
+        else:
+            out.append({"h": "block", "a": [{"h": "=", "a": [lhs, e], "synth": True}]})
+    return {"h": "if", "a": out}
+
+
 def expand_tuple_assignments(stmts):
     """(a, b) = (x, y) -> a = x; b = y, when no right side uses a left-side
     name (then the order does not matter)."""
@@ -6241,6 +6537,10 @@ def main(argv=None):
                          "Julia file with its procedures (plus main.f90 for top-level code)")
     ap.add_argument("--real-kind", choices=sorted(REAL_KINDS), default="double",
                     help="kind of real(dp) (Julia Float64 maps to double)")
+    ap.add_argument("--replace", action="append", default=[], metavar="NAME=PROC",
+                    help="call the Fortran procedure PROC (e.g. a helper such as j2f_amd) "
+                         "wherever the Julia function NAME is called, and do not translate "
+                         "NAME; may be repeated")
     args = ap.parse_args(argv)
     julia = find_julia(args.julia)
     tr = Translator(julia, Path(args.source))
@@ -6248,6 +6548,7 @@ def main(argv=None):
     tr.only = args.only
     tr.exclude = args.exclude
     tr.real_kind = args.real_kind
+    tr.replace = dict(r.split("=", 1) for r in args.replace)
     tr.split = bool(args.split)
     if args.infer is not None:
         tr.infer_script = args.infer or args.source

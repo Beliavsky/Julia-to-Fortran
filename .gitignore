@@ -3,3 +3,4 @@ build/
 *.o
 *.exe
 __pycache__/
+tests/env/Manifest.toml
