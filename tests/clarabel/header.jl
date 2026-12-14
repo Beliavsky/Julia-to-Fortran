@@ -24,6 +24,16 @@ end
 Base.@kwdef struct Settings{T}
     linesearch_backtrack_step::T = 0.8
     min_terminate_step_length::T = 1e-4
+    static_regularization_enable::Bool = true
+    static_regularization_constant::T = 1e-8
+    static_regularization_proportional::T = eps()^2
+    dynamic_regularization_eps::T = 1e-13
+    dynamic_regularization_delta::T = 2e-7
+    iterative_refinement_enable::Bool = true
+    iterative_refinement_reltol::T = 1e-13
+    iterative_refinement_abstol::T = 1e-12
+    iterative_refinement_max_iter::DefaultInt = 10
+    iterative_refinement_stop_ratio::T = 5
 end
 
 # only named in a Union in the cone operation files

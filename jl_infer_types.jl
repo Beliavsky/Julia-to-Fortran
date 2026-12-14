@@ -80,6 +80,11 @@ function describe(io::IO, @nospecialize(T))
         # a Diagonal matrix (stored by the translation as its diagonal vector)
         k = "diagonal"
         name = "Diagonal"
+    elseif T <: AbstractArray && nameof(T) in (:Symmetric, :Hermitian) &&
+           nameof(T.parameters[end]) === :SparseMatrixCSC
+        # Symmetric of a sparse matrix (j2f_sym_csc)
+        k = "struct"
+        name = "SymmetricSparse"
     elseif T <: AbstractArray && nameof(T) in (:SparseMatrixCSC, :SparseVector)
         # a sparse matrix is a struct (sparse_csc), not a dense array
         k = "struct"

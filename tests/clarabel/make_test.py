@@ -15,6 +15,8 @@ Tests:
   cone3d_test  Clarabel's exponential and power cone operations
   kkt_test     Clarabel's assembly of the sparse KKT matrix and its index maps,
                for a nonnegative and a (sparsely expanded) second-order cone
+  kktsolve_test  Clarabel's composite cone operations and its direct LDL KKT
+               solver (with QDLDL): scale, assemble, factor, solve, refine
   qdldl_test   the QDLDL package (sparse LDL' factorization) that Clarabel
                uses for its KKT systems: factor, solve, update and refactor,
                dynamic regularization. Its Julia side needs AMD and QDLDL
@@ -38,8 +40,14 @@ sys.path.insert(0, str(ROOT))
 import julia_to_fortran as j2f  # noqa: E402
 import run_tests  # noqa: E402
 
-# each test: header (or none), (source, file, names of top-level definitions
-# to copy), (source, file) to include, the driver, and translator options
+def skip(*heads):
+    """Edits that mark the definitions starting with heads '# j2f: skip'
+    (Julia still runs them; the translator leaves them out)."""
+    return [(h, "# j2f: skip\n" + h) for h in heads]
+
+
+# each test: header files, (source, file, names of top-level definitions
+# to copy), (source, file[, edits]) to include (with edits, a changed copy), the driver, and translator options
 CASES = {
     "cone_test": dict(
         header=["header.jl"],
@@ -82,6 +90,45 @@ CASES = {
                   ("clarabel", "kktsolvers/direct-ldl/directldl_kkt_assembly.jl")],
         driver="driver_kkt.jl",
         project="tests/env"),
+    "kktsolve_test": dict(
+        header=["header.jl", "header_kkt.jl", "header_kktsolve.jl"],
+        copied=[("clarabel", "cones/cone_types.jl", ["NonnegativeCone", "SecondOrderConeSparseData",
+                                                     "SecondOrderCone", "GenPowerConeData",
+                                                     "GenPowerCone"]),
+                ("clarabel", "utils/mathutils.jl", ["logsafe", "dot_shifted", "sumsq",
+                                                    "norm_shifted", "triangular_number", "mean"]),
+                ("clarabel", "cones/coneops_genpowcone.jl", ["dim1", "dim2", "dim", "degree", "numel",
+                                                             "is_sparse_expandable", "is_symmetric",
+                                                             "Hs_is_diagonal"])],
+        included=[("qdldl", "QDLDL.jl"),
+                  ("clarabel", "cones/coneops_defaults.jl"),
+                  ("clarabel", "cones/coneops_symmetric_common.jl"),
+                  ("clarabel", "cones/coneops_nncone.jl"),
+                  ("clarabel", "cones/coneops_socone.jl"),
+                  ("clarabel", "cones/coneops_compositecone.jl"),
+                  ("clarabel", "utils/csc_assembly.jl"),
+                  ("clarabel", "kktsolvers/direct-ldl/directldl_datamaps.jl"),
+                  ("clarabel", "kktsolvers/direct-ldl/directldl_kkt_assembly.jl"),
+                  ("clarabel", "kktsolvers/kktsolver_defaults.jl", skip(
+                      "function kktsolver_linear_solver_info")),
+                  # the LDL solver is chosen from a Symbol setting by
+                  # dispatch on Val types: QDLDL is used directly instead
+                  ("clarabel", "kktsolvers/direct-ldl/directldl_defaults.jl", skip(
+                      "function ldlsolver_constructor", "function ldlsolver_matrix_shape",
+                      "function ldlsolver_is_available", "function linear_solver_info")),
+                  ("clarabel", "kktsolvers/direct-ldl/directldl_qdldl.jl", [
+                      ("import QDLDL\n", "")] + skip(
+                      "ldlsolver_constructor(::Val{:qdldl})", "ldlsolver_matrix_shape(::Val{:qdldl})",
+                      "ldlsolver_is_available(::Val{:qdldl})", "function linear_solver_info")),
+                  ("clarabel", "kktsolvers/kktsolver_directldl.jl", [
+                      ("(kktshape, ldlsolverT) = get_ldlsolver_config(settings)",
+                       "kktshape = :triu"),
+                      ("ldlsolver = ldlsolverT{T}(KKT,Dsigns,settings)",
+                       "ldlsolver = QDLDLDirectLDLSolver{T}(KKT,Dsigns,settings)")] + skip(
+                      "function get_ldlsolver_config", "function kktsolver_linear_solver_info"))],
+        driver="driver_kktsolve.jl",
+        project="tests/env",
+        options={"replace": {"_get_amd_ordering": "j2f_amd"}}),
     "qdldl_test": dict(
         header=[],
         copied=[],
@@ -118,8 +165,19 @@ def build(srcs, out_dir, name, case):
         parts.append(f"# ---- copied from {which} {rel}")
         parts.extend(extract(srcs[which] / rel, n) for n in names)
     parts.append("# ---- the package code under test")
-    for which, rel in case["included"]:
-        parts.append(f'include("{(srcs[which] / rel).as_posix()}")')
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for which, rel, *edits in case["included"]:
+        path = srcs[which] / rel
+        if edits:
+            # a copy with the listed changes (see EDITS)
+            text = path.read_text(encoding="utf-8").replace("\r\n", "\n")
+            for old, new in edits[0]:
+                if text.count(old) != 1:
+                    raise SystemExit(f"{rel}: expected one {old!r}")
+                text = text.replace(old, new)
+            path = out_dir / f"{name}_{Path(rel).name}"
+            path.write_text(text, encoding="utf-8")
+        parts.append(f'include("{path.as_posix()}")')
     parts.append((HERE / case["driver"]).read_text(encoding="utf-8"))
     out_dir.mkdir(parents=True, exist_ok=True)
     jl = out_dir / f"{name}.jl"
@@ -144,7 +202,7 @@ def main():
     for name, case in CASES.items():
         if args.only and name != args.only:
             continue
-        if any(which not in srcs for which, _ in case["included"]):
+        if any(inc[0] not in srcs for inc in case["included"]):
             print(f"SKIP {name}: give --qdldl-src")
             continue
         jl = build(srcs, build_dir / "clarabel_test", name, case)

@@ -672,7 +672,30 @@ class Ctx:
         v = self.vars.get(jname)
         if v is None and self.parent is not None:
             v = self.parent.lookup(jname)
+            if v is not None and v.role == "assoc" and getattr(v, "assoc_code", None):
+                # an associate name of the host is not visible in an internal
+                # procedure: use what it stands for
+                v = copy.copy(v)
+                v.fname = self.parent.expand_assoc(v.assoc_code)
         return v
+
+    def expand_assoc(self, code):
+        """code with a leading associate name (of this procedure or its hosts)
+        replaced by what it stands for."""
+        for _ in range(10):
+            mt = re.match(r"(\w+)(.*)", code, re.S)
+            if not mt:
+                break
+            hit = None
+            c = self
+            while c is not None and hit is None:
+                hit = next((v for v in c.vars.values() if v.fname == mt.group(1) and v.role == "assoc"
+                            and getattr(v, "assoc_code", None)), None)
+                c = c.parent
+            if hit is None:
+                break
+            code = hit.assoc_code + mt.group(2)
+        return code
 
     def var(self, jname, ty=None, role="local"):
         inferred = getattr(self.proc, "inferred_locals", {}).get(jname) if self.proc else None
@@ -773,7 +796,13 @@ type :: sparse_csc
    integer :: m = 0, n = 0
    integer, allocatable :: colptr(:), rowval(:)
    real(dp), allocatable :: nzval(:)
-end type sparse_csc"""
+end type sparse_csc
+
+type :: j2f_sym_csc
+   ! Julia Symmetric(A, uplo) of a sparse matrix: only the uplo triangle of A is used
+   type(sparse_csc) :: a
+   character(len=1) :: uplo = "U"
+end type j2f_sym_csc"""
 
 
 class Translator:
@@ -1283,6 +1312,12 @@ class Translator:
             if base in self.param_aliases:
                 ps, body = self.param_aliases[base]
                 return self.type_of_typenode(substitute(body, dict(zip(ps, targs))), where)
+            if base in ("Symmetric", "Hermitian") and len(targs) == 2 and is_expr(targs[1], "curly") \
+                    and qname(A(targs[1])[0]) in ("SparseMatrixCSC", "AbstractSparseMatrix"):
+                self.uses_sparse = True
+                return Ty("derived", 0, "j2f_sym_csc")
+            if base in ("Symmetric", "Hermitian") and len(targs) == 1:
+                return None   # Symmetric{T} of a dense or a sparse matrix: from the calls
             if base in VEC_NAMES | MAT_NAMES:
                 # StaticArrays put the sizes first: SVector{3,T}, MMatrix{3,3,T,9}
                 eargs = [t for t in targs if not is_int(t)]
@@ -1369,9 +1404,35 @@ class Translator:
             if name in self.procs and not self.procs[name]:
                 del self.procs[name]
 
+    def find_sym_aliases(self):
+        """A struct field set (in its constructor) to Symmetric(X) where X is
+        given to another field: the field is a view of that field's matrix."""
+        for ms in self.procs.values():
+            for m in ms:
+                st = m.ctor_of
+                if st is None:
+                    continue
+                syms = {A(x)[0]["s"]: A(A(x)[1])[1] for x in walk(m.body)
+                        if is_expr(x, "=") and is_sym(A(x)[0]) and call_name(A(x)[1]) in ("Symmetric", "Hermitian")
+                        and len(A(A(x)[1])) >= 2}
+                for x in walk(m.body):
+                    if call_name(x) != "new":
+                        continue
+                    args = A(x)[1:]
+                    fields = [f for f, _ in st.fields]
+                    for k, a in enumerate(args):
+                        if k < len(fields) and is_sym(a) and a["s"] in syms and is_sym(syms[a["s"]]):
+                            src = syms[a["s"]]["s"]
+                            g = next((fields[j] for j, b in enumerate(args) if j < len(fields)
+                                      and is_sym(b, src)), None)
+                            if g is not None:
+                                st.sym_alias = getattr(st, "sym_alias", {})
+                                st.sym_alias[fields[k]] = g
+
     def setup(self):
         self.find_sole_implementations()
         self.find_delegations()
+        self.find_sym_aliases()
         names = set()
         for name, st in self.structs.items():
             names.add(st.fname.lower())
@@ -1443,6 +1504,12 @@ class Translator:
                 for k, m in enumerate(plain, 1):
                     m.fname = f"{base}_{k}"
                     m.generic = base
+                    names.add(m.fname.lower())
+            for m in plain:
+                if getattr(m, "type_suffix", None):
+                    # a clone for one binding of a ::Type{Z} argument: the
+                    # calls name it (the clones have the same arguments)
+                    m.fname, m.generic = f"{base}_{m.type_suffix}", None
                     names.add(m.fname.lower())
         for jn, c in self.consts.items():
             fn = translit(jn)
@@ -1563,6 +1630,9 @@ class Translator:
             if name == "SparseMatrixCSC":
                 self.uses_sparse = True
                 return Ty("derived", 0, "sparse_csc")
+            if name == "SymmetricSparse":
+                self.uses_sparse = True
+                return Ty("derived", 0, "j2f_sym_csc")
             return None
         if k == "abstract":
             # Any, Number, AbstractArray ... say nothing: leave the type to a
@@ -1624,6 +1694,12 @@ class Translator:
         p.local_tys.update(p.inferred_locals)
 
     def setup_proc(self, p):
+        # SparseMatrixCSC{T,Ti}: Ti is the index type
+        for prm in p.params:
+            for x in walk(prm.tynode) if prm.tynode is not None else []:
+                if is_expr(x, "curly") and qname(A(x)[0]) in ("SparseMatrixCSC", "AbstractSparseMatrix") \
+                        and len(A(x)) >= 3 and is_sym(A(x)[2]) and A(x)[2]["s"] in p.where:
+                    p.where[A(x)[2]["s"]] = INT
         # f(::Type{Z}, x): Z is bound from the calls (a type, not a value) and
         # the argument is dropped from the Fortran procedure
         if not hasattr(p, "type_params"):
@@ -1665,6 +1741,15 @@ class Translator:
             # a function whose last statement is x = e returns that value
             A(p.body).append({"h": "return", "a": [A(rs[-1])[0]]})
         add_implicit_return(p.body, top=True)
+        for r in walk(p.body):
+            if is_expr(r, "return") and A(r) and call_name(A(r)[0]) == "ErrorException":
+                # returning (not throwing) an ErrorException: Clarabel uses it
+                # to mark code that should not be reached
+                r["h"], r["a"] = "call", [{"s": "error"}] + A(A(r)[0])[1:]
+            if is_expr(r, "return") and A(r) and is_expr(A(r)[0], "tuple") and A(A(r)[0]) \
+                    and all(is_num_literal(x) for x in A(A(r)[0])):
+                # a tuple of constants (Dsigns(::SOCExpansionMap) = (-1,1)): an array
+                r["a"] = [{"h": "vect", "a": A(A(r)[0])}]
         rets = [r for r in walk(p.body) if is_expr(r, "return")]
         vals = [A(r)[0] if A(r) else None for r in rets]
         vals = [v for v in vals if v is not None and not is_sym(v, "nothing")]
@@ -1707,6 +1792,7 @@ class Translator:
                 # call signatures count only from the last round (earlier
                 # rounds see provisional types)
                 p.callsigs = set()
+                p.type_calls = {}
                 for prm in p.params:
                     if prm.callsite is not None:
                         prm.callsite_prev = prm.callsite
@@ -1733,6 +1819,31 @@ class Translator:
         integer vectors): one clone per combination, under a generic name."""
         changed = False
         for name, ms in list(self.procs.items()):
+            # f(::Type{Z}, ...) called with different types Z: one clone per type
+            if len(ms) == 1 and len(getattr(ms[0], "type_calls", {})) > 1 \
+                    and getattr(ms[0], "type_key", None) is None:
+                m = ms[0]
+                clones = []
+                for key, bnd in sorted(m.type_calls.items(), key=lambda kv: repr(kv[0])):
+                    c = copy.copy(m)
+                    c.params = [copy.copy(q) for q in m.params]
+                    for q in c.params:
+                        q.callsite = q.callsite_prev = None
+                    c.where = dict(m.where)
+                    for z, t in bnd:
+                        c.where[z] = t
+                    c.type_key = key
+                    c.type_suffix = "_".join(t.dname if t.base == "derived" else t.base
+                                             for _, t in bnd) or "any"
+                    c.local_tys, c.intents, c.callsigs = {}, {}, set()
+                    c.generic, c.sig, c.ret_ty, c.out_tys = None, None, UNK, []
+                    clones.append(c)
+                k = next(i for i, it in enumerate(self.items) if it[0] == "proc" and it[1] is m)
+                file, line = self.items[k][2], self.items[k][3]
+                self.items[k:k + 1] = [("proc", c, file, line) for c in clones]
+                self.procs[name] = clones
+                changed = True
+                continue
             new = []
             for m in ms:
                 sigs = [sg for sg in getattr(m, "callsigs", set()) if sg]
@@ -1849,18 +1960,26 @@ class Translator:
 
     def passed_type(self, body, name):
         """The declared type of the procedure argument that variable name is
-        passed to, if it is passed directly to a package procedure."""
+        passed to, if it is passed directly to a package procedure (or a copy
+        of it, x = copy(name), is passed to an array argument)."""
+        names = {name}
+        for x in walk(body):
+            if is_expr(x, "=") and is_sym(A(x)[0]) and (
+                    is_sym(A(x)[1], name) or (call_name(A(x)[1]) == "copy" and len(A(A(x)[1])) == 2
+                                              and is_sym(A(A(x)[1])[1], name))):
+                names.add(A(x)[0]["s"])
         for x in walk(body):
             cn = call_name(x)
             if cn not in self.procs:
                 continue
             pos, _ = split_call_args(x)
             for k, a in enumerate(pos):
-                if is_sym(a, name):
+                if is_sym(a) and a["s"] in names:
                     for m in self.procs[cn]:
                         ps = [q for q in m.params if not q.keyword]
-                        if k < len(ps) and ps[k].declared and ps[k].ty is not None \
-                                and ps[k].ty.known and ps[k].ty.base != "function":
+                        if k < len(ps) and ps[k].ty is not None and ps[k].ty.known \
+                                and ps[k].ty.base != "function" \
+                                and (ps[k].declared or (a["s"] != name and ps[k].ty.rank > 0)):
                             return ps[k].ty
         return None
 
@@ -3855,7 +3974,7 @@ class Translator:
             # a local function used as a value: pass the internal procedure
             ip = self.internal_proc(ctx, s)
             return E(ip.fname, Ty("function", 0, ip.dname))
-        hv = ctx.parent.lookup(s) if ctx.parent is not None else None
+        hv = ctx.lookup(s) if ctx.parent is not None else None
         if hv is not None:
             return E(hv.fname, hv.ty)
         if ctx.end_stack and s == "end":
@@ -3905,10 +4024,18 @@ class Translator:
         if base.ty.dname == "diagonal" and f == "diag":
             return E(base.code, REAL.r(1))          # D.diag: the stored vector
         if base.ty.base == "derived":
+            if base.ty.dname == "j2f_unit_range" and f in ("start", "stop"):
+                return E(f"{base.code}%{'first' if f == 'start' else 'last'}", INT)
             if base.ty.dname == "sparse_csc":
                 tys = {"m": INT, "n": INT, "colptr": INT.r(1), "rowval": INT.r(1), "nzval": REAL.r(1)}
                 return E(f"{base.code}%{f}", tys.get(f, UNK))
             st = next((s for s in self.structs.values() if s.fname == base.ty.dname), None)
+            if st is not None and f in getattr(st, "sym_alias", {}):
+                # the field is Symmetric(other field) in Julia, sharing its
+                # memory: build it from the other field's current value
+                g = st.sym_alias[f]
+                return E(f"j2f_sym_csc({base.code}%{st.fnames[g]}, {base.code}%{st.fnames[f]}%uplo)",
+                         st.ftys[f])
             if st is not None:
                 if f in st.ftys:
                     return E(f"{base.code}%{st.fnames[f]}", st.ftys[f])
@@ -4610,16 +4737,30 @@ class Translator:
             # f(Int, x) for f(::Type{Z}, x): bind Z, drop the type argument
             where = ctx.proc.where if ctx.proc else {}
             drop = set()
+            bnd = []
             for k, z in tps:
                 if k < len(pos):
                     t = self.type_of_typenode(pos[k], where)
                     if t is not None:
-                        for m in ms:
-                            m.where[z] = t
+                        bnd.append((z, t))
                     drop.add(k)
             keep = [k for k in range(len(pos)) if k not in drop]
             pos = [pos[k] for k in keep]
             arg_es = [arg_es[k] for k in keep] if arg_es is not None else None
+            key = tuple((z, t.base, t.rank, t.dname) for z, t in bnd)
+            bound = [m for m in ms if getattr(m, "type_key", None) is not None]
+            if bound:
+                # the clone for this binding (see specialize)
+                pick = [m for m in bound if m.type_key == key] or bound
+                m = pick[0]
+                if arg_es is None:
+                    arg_es = [self.expr(ctx, a) for a in pos]
+                return m.fname, self.call_args(ctx, m, pos, kw, arg_es), m
+            for m in ms:
+                m.type_calls = getattr(m, "type_calls", {})
+                m.type_calls[key] = bnd
+                for z, t in bnd:
+                    m.where[z] = t
         if arg_es is None:
             arg_es = [self.expr(ctx, a) for a in pos]
         m = self.resolve(name, [e.ty for e in arg_es], len(kw))
@@ -4732,6 +4873,9 @@ class Translator:
                 return E(f"{paren(a, P_MUL)} * {paren(b, P_MUL + 0.5)}", promote(a.ty.mono(), b.ty), P_MUL)
             return E(f"spread({a.code}, 2, size({b.code}, 2)) * {paren(b, P_MUL + 0.5)}",
                      promote(REAL, b.ty), P_MUL)
+        if a.ty.dname == "j2f_sym_csc" and b.ty.rank == 1:
+            self.helpers.add("j2f_symv_csc")
+            return E(f"j2f_symv_csc({a.code}, {b.code})", REAL.r(1))
         if a.ty.dname == "sparse_csc" and b.ty.rank == 1:
             h = "j2f_spmv_t" if a_adj else "j2f_spmv"
             self.helpers.add(h)
@@ -5455,8 +5599,16 @@ class Translator:
                                     f"j2f_symmetric({as_real(e).code}, {'.true.' if upper else '.false.'})",
                                     REAL.r(2))
         if e.ty.dname == "sparse_csc":
-            ctx.todo("Symmetric of a sparse matrix: only one triangle is stored; "
-                     "operations on it must use both")
+            # Symmetric(S, uplo): S and which of its triangles to use
+            if len(pos) > 1:
+                u = pos[1]
+                if isinstance(u, dict) and "q" in u:
+                    uc = f'"{jstr(u["q"])}"'
+                else:
+                    uc = self.expr(ctx, u).code
+            else:
+                uc = '"U"'
+            return E(f"j2f_sym_csc({e.code}, {uc})", Ty("derived", 0, "j2f_sym_csc"))
         return e
 
     f_Hermitian = f_Symmetric
@@ -6072,8 +6224,8 @@ end subroutine {bx}_push""".split("\n")
             if dflt is not None and t.rank == 0 and not t.poly and t.base != "character":
                 dctx = Ctx(self, None, True)
                 e = convert_to(self.expr(dctx, dflt), t)
-                if re.fullmatch(r"[-+]?[\d.]+(e[-+]?\d+)?(_dp)?|\.true\.|\.false\.|\w+", e.code) \
-                        and not dctx.todos:
+                if (re.fullmatch(r"[-+]?[\d.]+(e[-+]?\d+)?(_dp)?|\.true\.|\.false\.|\w+", e.code)
+                        or is_constant_expr(e.code)) and not dctx.todos and not dctx.lines:
                     line += f" = {e.code}"
                 else:
                     out.append(f"   ! j2f: default {jstr(dflt)} of field {fj} is not a constant")
@@ -6257,6 +6409,25 @@ def is_new_call(n):
     return is_sym(f, "new") or (is_expr(f, "curly") and is_sym(A(f)[0], "new"))
 
 
+CONST_INTRINSICS = {"epsilon", "huge", "tiny", "sqrt", "real", "int", "dp", "abs", "min", "max"}
+
+
+def is_constant_expr(code):
+    """Whether Fortran code is a constant expression: numbers, operators and
+    intrinsics allowed in one (epsilon(1.0_dp)**2)."""
+    code = re.sub(r"\d[\d.]*(e[-+]?\d+)?(_dp)?", "0", code)
+    names = set(re.findall(r"[A-Za-z_]\w*", code))
+    return names <= CONST_INTRINSICS and re.fullmatch(r"[\w\s.+\-*/(),]*", code) is not None
+
+
+def is_num_literal(n):
+    """A number, or a signed number."""
+    if is_int(n) or is_float(n):
+        return True
+    return is_expr(n, "call") and len(A(n)) == 2 and qname(A(n)[0]) in ("-", "+") \
+        and (is_int(A(n)[1]) or is_float(A(n)[1]))
+
+
 def where_param_guess(name):
     """Type for an unbounded type parameter such as T. A heuristic: a name
     like M3T or MT is a real matrix type and V3T or VT a real vector type (as
@@ -6265,6 +6436,8 @@ def where_param_guess(name):
         return REAL.r(2)
     if re.fullmatch(r"(V|Vec)\d*T?", name):
         return REAL.r(1)
+    if name in ("Ti", "Tind", "Int"):
+        return INT    # the index type of SparseMatrixCSC{Tv,Ti}
     return REAL
 
 

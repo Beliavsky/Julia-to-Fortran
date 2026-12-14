@@ -827,6 +827,29 @@ function j2f_spmv(a, x) result(y)
 end function j2f_spmv
 """, deps=["sparse"])
 
+helper("j2f_symv_csc", """
+function j2f_symv_csc(s, x) result(y)
+   ! Julia Symmetric(A, uplo)*x for a sparse A: the entries of the uplo
+   ! triangle (and the diagonal) stand for both triangles
+   type(j2f_sym_csc), intent(in) :: s
+   real(dp), intent(in) :: x(:)
+   real(dp) :: y(s%a%m)
+   integer :: i, j, p
+   y = 0.0_dp
+   do j = 1, s%a%n
+      do p = s%a%colptr(j), s%a%colptr(j+1) - 1
+         i = s%a%rowval(p)
+         if (i == j) then
+            y(i) = y(i) + s%a%nzval(p) * x(j)
+         else if ((i < j) .eqv. (s%uplo == "U")) then
+            y(i) = y(i) + s%a%nzval(p) * x(j)
+            y(j) = y(j) + s%a%nzval(p) * x(i)
+         end if
+      end do
+   end do
+end function j2f_symv_csc
+""", deps=["sparse"])
+
 helper("j2f_spmv_t", """
 function j2f_spmv_t(a, x) result(y)
    ! Julia A'*x for a sparse matrix
