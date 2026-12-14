@@ -1709,8 +1709,19 @@ class Translator:
                                       A(x)[0]] if a is not None and is_sym(a)}
                 declared |= {A(A(x)[0])[0]["s"] for x in walk(m.body) if is_expr(x, "global")
                              and is_expr(A(x)[0], "=", "+=", "-=", "*=", "/=") and is_sym(A(A(x)[0])[0])}
-                assigned = {A(x)[0]["s"] for x in walk(m.body)
-                            if is_expr(x, "=", "+=", "-=", "*=", "/=") and is_sym(A(x)[0])}
+                assigned = set()
+                for x in walk(m.body):
+                    if is_expr(x, "=", "+=", "-=", "*=", "/=", "^=", "\u00f7="):
+                        t = A(x)[0]
+                        if is_sym(t):
+                            assigned.add(t["s"])
+                        elif is_expr(t, "tuple"):
+                            assigned.update(y["s"] for y in walk(t) if is_sym(y))
+                        elif is_expr(t, "::") and is_sym(A(t)[0]):
+                            assigned.add(A(t)[0]["s"])
+                    if is_expr(x, "local"):
+                        assigned.update(y["s"] for y in walk(x) if is_sym(y))
+                assigned -= {A(x)[0]["s"] for x in walk(m.body) if is_expr(x, "global") and is_sym(A(x)[0])}
                 params = {q.jname for q in m.params}
                 used = {x["s"] for x in walk(m.body) if is_sym(x)}
                 g = ((used & script_assigned) - assigned - params - set(self.procs) - set(self.consts)) | \
