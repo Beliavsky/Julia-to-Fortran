@@ -59,8 +59,15 @@ helpers use default integers throughout.
   functions returning tuples become subroutines with `intent(out)` arguments
 * keyword and default arguments become `optional` arguments; an argument
   defaulting to `nothing` is tested with `present()`
-* `try`/`catch`/`finally`: the try block runs as written; Fortran has no
-  exceptions, so the catch block is kept for review in a block that never runs
+* `try`/`catch`/`finally`: an `error`/`throw` written in the try block leaves
+  it (a named `block` and `exit`) and runs the catch block, where `err isa T`
+  tests the exception's type; errors raised inside called procedures still
+  stop the program
+* `let` and `begin` blocks (also as values); script variables that functions
+  use become module (global) variables; varargs `f(xs...)` and splatting;
+  recursion (`recursive`); functions returning several values used as values
+* functions that return closures (`x -> a*x + b` capturing `a`, `b`) become
+  structs of the captured values with a callable method
 
 **Types**
 * `struct`/`mutable struct` become derived types `<Name>_t`; inner and outer
@@ -76,6 +83,15 @@ helpers use default integers throughout.
   `class(...), allocatable` values; `if x isa T ... elseif x isa U` becomes
   `select type`
 * `@enum` values become integer constants; `const T = Float64` is a type alias
+* `Base.:+` and other operator methods on structs become `interface
+  operator(+)`; callable structs `(f::T)(x)`, custom `getindex`/`setindex!`/
+  `lastindex`, and `Base.iterate` methods (loops and `collect`) translate
+* heterogeneous and named tuples become one variable per component
+* `Dict{K,V}` (keys and values of Int, Float64, String, Bool) becomes a
+  generated derived type with keys and values in insertion order (Julia's
+  iteration order is unspecified); `Set` becomes a vector without repeats;
+  vectors of vectors become arrays of a derived type; `Rational` becomes
+  `j2f_rational` with its operators; `Dates.Date` its day number
 * `Union{Nothing, X}` fields stored as allocatable are tested with
   `allocated()` and set to `nothing` by deallocating
 * type parameters (`where {T<:AbstractFloat}`) map to `real(dp)`, integer type
@@ -89,7 +105,11 @@ helpers use default integers throughout.
   matrices, 2-D comprehensions
 * `y = view(x, ...)`, `y = @view x[...]` and `y = x` become **associate**
   blocks (when `y` is not reassigned), so changes through `y` reach `x` as in
-  Julia; element loops over arrays of structs use associate too
+  Julia; element loops over arrays of structs use associate too; `reshape`,
+  `vec` and `transpose` views are translated in terms of the array they view
+* broadcasting expands singleton dimensions (a vector against a matrix, a
+  `1 x n` row, `reshape(x, 1, n, 1)`) with `spread`, when the shapes are
+  evident from the code
 * `zeros`, `ones`, `fill`, `similar`, `x = []` then `push!`, `pop!`,
   `insert!`, `deleteat!`, `resize!`, `empty!`, `sort`, `sort!`, `sortperm`,
   `findall`, `findfirst`, `cumsum`, `cumprod`, `hcat`, ...
@@ -121,6 +141,24 @@ helpers use default integers throughout.
 * `println`, `print`, `@printf` (formats converted), also with an `io`
   argument; `@sprintf` into a string; `string(x)` and `"$x"`; `*` and `^` on
   strings; symbols such as `:triu` become character constants
+* output as Julia prints it: floats in Julia's shortest form (`2.5`,
+  `1.0e-5`), `true`/`false`, vectors as `[1, 2, 3]`
+* `Vector{String}` becomes an array of `j2f_string`; `split`, `join`, `strip`,
+  `replace`, `startswith`, `occursin`, `uppercase`, `parse`, `tryparse`,
+  `readline`, `ARGS`, UTF-8 aware `length`/indexing/`nextind`, `Char`
+* `IOBuffer` (print into it, `readline`, `eachline`, `eof`, `take!`),
+  `readdlm`/`writedlm`, `mktemp() do path, io` (an in-memory buffer)
+
+**Numerics**
+* math (`log1p`, `expm1`, `gcd`, `binomial`, `sinpi`, `nextfloat`, `clamp`,
+  rounding to even, ...), complex numbers (`im`, `angle`, `conj`, adjoint),
+  `Statistics` (`mean`, `median`, `var`, `std`, `cov`, `cor`, `quantile`,
+  reductions with `dims`), `LinearAlgebra` factorizations (`cholesky`, `lu`,
+  `qr`, symmetric `eigen`, `svd`, `rank`, `cross`, `norm`, matrix powers)
+  without LAPACK, random numbers with generator objects (`rand`, `randn`,
+  `randperm`, `shuffle!`; a different stream from Julia's)
+* Julia's `Int` is 64 bits: compile with `-fdefault-integer-8` (gfortran)
+  when a program needs integers beyond 32 bits
 
 **Also**: a `# j2f: skip` comment on the line before a definition marks it as
 Julia-only (not translated); Unicode names are transliterated (`αmax` becomes `alphamax`); names
@@ -156,15 +194,15 @@ python julia_to_fortran.py examples/infer/infer_lib.jl --infer examples/infer/in
 
 * An alias assigned more than once (`y = x` and later `y = z`) is copied, not
   associated; such assignments are marked.
-* `try`/`catch` cannot catch anything in Fortran; rework it to return an error
-  status.
+* `try`/`catch` catches only errors raised in the try block itself; errors in
+  called procedures stop the program.
 * Methods of one function that become type-bound procedures must have
   matching signatures; the translator unifies their argument types and
   intents and gives the dummy arguments the same names.
-* Multiple dispatch on arguments other than the first, `typeof`, `isa` outside
-  an `if` chain, multi-statement closures, varargs and splatting,
-  MathOptInterface methods and `show` methods are not translated; they are
-  marked with TODO comments.
+* Not translated (marked with TODO comments): BigInt/BigFloat, user macros,
+  `missing`, variables whose type changes, fixed-width integer wraparound
+  (`Int8`, `UInt8`), shared references between elements (`fill([0], 3)`,
+  shallow `copy` of nested arrays), MathOptInterface and `show` methods.
 
 ## Tools
 
@@ -199,6 +237,14 @@ python julia_to_fortran.py examples/infer/infer_lib.jl --infer examples/infer/in
   compile errors and TODO marks, to show where manual work is needed.
 
 ## Results so far
+
+* A corpus of 200 general Julia test programs (scalars, control flow,
+  functions, arrays, matrices, strings and I/O, types and collections, math,
+  linear algebra, statistics and random numbers, algorithms, numerical
+  methods, modules and advanced features, applied programs): 190 translate,
+  compile and print the same output as Julia. The rest use BigInt/BigFloat,
+  macros, `missing`, `Int8`/`UInt8` wraparound, type-changing variables or
+  shared mutable references.
 
 * The ten examples (basics, a QDLDL-style LDL' factorization, abstract
   types, structs, closures, arrays and linear algebra, control flow, strings,

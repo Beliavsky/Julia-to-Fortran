@@ -2274,6 +2274,278 @@ elemental function j2f_isequal_r(a, b) result(r)
 end function j2f_isequal_r
 """)
 
+helper("j2f_io_write", """
+subroutine j2f_io_write(io, text)
+   ! print/write to an IOBuffer
+   type(j2f_iobuf), intent(inout) :: io
+   character(len=*), intent(in) :: text
+   if (.not. allocated(io%s)) io%s = ""
+   io%s = io%s // text
+end subroutine j2f_io_write
+""")
+
+helper("j2f_io_readline", """
+subroutine j2f_io_readline(io, line)
+   ! readline(io) for an IOBuffer
+   type(j2f_iobuf), intent(inout) :: io
+   character(len=:), allocatable, intent(out) :: line
+   integer :: k
+   if (io%pos > len(io%s)) then
+      line = ""
+      return
+   end if
+   k = index(io%s(io%pos:), achar(10))
+   if (k == 0) then
+      line = io%s(io%pos:)
+      io%pos = len(io%s) + 1
+   else
+      line = io%s(io%pos:io%pos+k-2)
+      io%pos = io%pos + k
+   end if
+end subroutine j2f_io_readline
+""")
+
+helper("j2f_io_lines", """
+function j2f_io_lines(io) result(lines)
+   ! eachline(io) for an IOBuffer: the rest of its lines
+   type(j2f_iobuf), intent(inout) :: io
+   type(j2f_string), allocatable :: lines(:)
+   character(len=:), allocatable :: line
+   allocate(lines(0))
+   do while (io%pos <= len(io%s))
+      call j2f_io_readline(io, line)
+      lines = [lines, j2f_string(line)]
+   end do
+end function j2f_io_lines
+""", deps=["j2f_string", "j2f_io_readline"])
+
+helper("j2f_readdlm", """
+function j2f_readdlm(io, delim) result(a)
+   ! DelimitedFiles.readdlm(io, delim, Float64) for an IOBuffer
+   type(j2f_iobuf), intent(inout) :: io
+   character(len=*), intent(in) :: delim
+   real(dp), allocatable :: a(:,:)
+   type(j2f_string), allocatable :: rows(:), cells(:)
+   character(len=:), allocatable :: line
+   integer :: i, j, nc
+   allocate(rows(0))
+   do while (io%pos <= len(io%s))
+      call j2f_io_readline(io, line)
+      if (len_trim(line) > 0) rows = [rows, j2f_string(line)]
+   end do
+   nc = 0
+   if (size(rows) > 0) then
+      cells = j2f_split(rows(1)%s, delim)
+      nc = size(cells)
+   end if
+   allocate(a(size(rows), nc))
+   do i = 1, size(rows)
+      cells = j2f_split(rows(i)%s, delim)
+      do j = 1, nc
+         a(i, j) = j2f_parse_r(cells(j)%s)
+      end do
+   end do
+end function j2f_readdlm
+""", deps=["j2f_string", "j2f_io_readline", "j2f_split", "j2f_parse_r"])
+
+helper("j2f_writedlm_i", """
+subroutine j2f_writedlm_i(io, a, delim)
+   ! DelimitedFiles.writedlm(io, A, delim) for an integer matrix
+   type(j2f_iobuf), intent(inout) :: io
+   integer, intent(in) :: a(:,:)
+   character(len=*), intent(in) :: delim
+   character(len=32) :: buf
+   integer :: i, j
+   if (.not. allocated(io%s)) io%s = ""
+   do i = 1, size(a, 1)
+      do j = 1, size(a, 2)
+         write(buf, "(i0)") a(i, j)
+         if (j > 1) io%s = io%s // delim
+         io%s = io%s // trim(buf)
+      end do
+      io%s = io%s // achar(10)
+   end do
+end subroutine j2f_writedlm_i
+""")
+
+helper("j2f_writedlm_r", """
+subroutine j2f_writedlm_r(io, a, delim)
+   ! DelimitedFiles.writedlm(io, A, delim) for a real matrix
+   type(j2f_iobuf), intent(inout) :: io
+   real(dp), intent(in) :: a(:,:)
+   character(len=*), intent(in) :: delim
+   integer :: i, j
+   if (.not. allocated(io%s)) io%s = ""
+   do i = 1, size(a, 1)
+      do j = 1, size(a, 2)
+         if (j > 1) io%s = io%s // delim
+         io%s = io%s // j2f_str_r(a(i, j))
+      end do
+      io%s = io%s // achar(10)
+   end do
+end subroutine j2f_writedlm_r
+""", deps=["j2f_str_r"])
+
+helper("j2f_date", """
+pure function j2f_date(y, m, d) result(n)
+   ! Dates.Date(y, m, d) as Julia's day number (Date(1,1,1) is 1)
+   integer, intent(in) :: y, m, d
+   integer :: n, yy, mm, era, yoe, doy, doe
+   yy = y
+   mm = m
+   if (mm <= 2) yy = yy - 1
+   era = (yy - modulo(yy, 400)) / 400
+   yoe = yy - era * 400
+   if (mm > 2) then
+      doy = (153 * (mm - 3) + 2) / 5 + d - 1
+   else
+      doy = (153 * (mm + 9) + 2) / 5 + d - 1
+   end if
+   doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+   n = era * 146097 + doe - 719468 + 719163
+end function j2f_date
+""")
+
+helper("j2f_date_ymd", """
+pure subroutine j2f_date_ymd(n, y, m, d)
+   ! the year, month and day of Julia day number n
+   integer, intent(in) :: n
+   integer, intent(out) :: y, m, d
+   integer :: z, era, doe, yoe, doy, mp
+   z = n - 719163 + 719468
+   era = (z - modulo(z, 146097)) / 146097
+   doe = z - era * 146097
+   yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+   y = yoe + era * 400
+   doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+   mp = (5 * doy + 2) / 153
+   d = doy - (153 * mp + 2) / 5 + 1
+   if (mp < 10) then
+      m = mp + 3
+   else
+      m = mp - 9
+   end if
+   if (m <= 2) y = y + 1
+end subroutine j2f_date_ymd
+""")
+
+helper("j2f_date_year", """
+pure function j2f_date_year(n) result(y)
+   integer, intent(in) :: n
+   integer :: y, m, d
+   call j2f_date_ymd(n, y, m, d)
+end function j2f_date_year
+""", deps=["j2f_date_ymd"])
+
+helper("j2f_date_month", """
+pure function j2f_date_month(n) result(m)
+   integer, intent(in) :: n
+   integer :: y, m, d
+   call j2f_date_ymd(n, y, m, d)
+end function j2f_date_month
+""", deps=["j2f_date_ymd"])
+
+helper("j2f_date_day", """
+pure function j2f_date_day(n) result(d)
+   integer, intent(in) :: n
+   integer :: y, m, d
+   call j2f_date_ymd(n, y, m, d)
+end function j2f_date_day
+""", deps=["j2f_date_ymd"])
+
+helper("j2f_isleapyear", """
+elemental function j2f_isleapyear(y) result(r)
+   ! Dates.isleapyear
+   integer, intent(in) :: y
+   logical :: r
+   r = (mod(y, 4) == 0 .and. mod(y, 100) /= 0) .or. mod(y, 400) == 0
+end function j2f_isleapyear
+""")
+
+helper("j2f_date_addmonths", """
+pure function j2f_date_addmonths(n, k) result(r)
+   ! date + Month(k): the same day of the month, or the month's last day
+   integer, intent(in) :: n, k
+   integer :: r, y, m, d, t, last
+   integer, parameter :: mdays(12) = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+   call j2f_date_ymd(n, y, m, d)
+   t = (y * 12 + m - 1) + k
+   y = (t - modulo(t, 12)) / 12
+   m = modulo(t, 12) + 1
+   last = mdays(m)
+   if (m == 2 .and. ((mod(y, 4) == 0 .and. mod(y, 100) /= 0) .or. mod(y, 400) == 0)) last = 29
+   r = j2f_date(y, m, min(d, last))
+end function j2f_date_addmonths
+""", deps=["j2f_date_ymd", "j2f_date"])
+
+helper("j2f_date_str", """
+function j2f_date_str(n) result(s)
+   ! string(date): yyyy-mm-dd
+   integer, intent(in) :: n
+   character(len=:), allocatable :: s
+   character(len=10) :: buf
+   integer :: y, m, d
+   call j2f_date_ymd(n, y, m, d)
+   write(buf, "(i4.4,'-',i2.2,'-',i2.2)") y, m, d
+   s = buf
+end function j2f_date_str
+""", deps=["j2f_date_ymd"])
+
+helper("j2f_rat", """
+pure function j2f_rat(a, b) result(r)
+   ! Julia a//b: a rational in lowest terms
+   integer, intent(in) :: a, b
+   type(j2f_rational) :: r
+   integer :: g
+   g = j2f_gcd(a, b)
+   if (g == 0) g = 1
+   r%num = a / g
+   r%den = b / g
+   if (r%den < 0) then
+      r%num = -r%num
+      r%den = -r%den
+   end if
+end function j2f_rat
+""", deps=["j2f_gcd"])
+
+helper("j2f_rat_ops", """
+pure function j2f_rat_add(a, b) result(r)
+   type(j2f_rational), intent(in) :: a, b
+   type(j2f_rational) :: r
+   r = j2f_rat(a%num * b%den + b%num * a%den, a%den * b%den)
+end function j2f_rat_add
+
+pure function j2f_rat_sub(a, b) result(r)
+   type(j2f_rational), intent(in) :: a, b
+   type(j2f_rational) :: r
+   r = j2f_rat(a%num * b%den - b%num * a%den, a%den * b%den)
+end function j2f_rat_sub
+
+pure function j2f_rat_mul(a, b) result(r)
+   type(j2f_rational), intent(in) :: a, b
+   type(j2f_rational) :: r
+   r = j2f_rat(a%num * b%num, a%den * b%den)
+end function j2f_rat_mul
+
+pure function j2f_rat_div(a, b) result(r)
+   type(j2f_rational), intent(in) :: a, b
+   type(j2f_rational) :: r
+   r = j2f_rat(a%num * b%den, a%den * b%num)
+end function j2f_rat_div
+
+pure function j2f_rat_eq(a, b) result(r)
+   type(j2f_rational), intent(in) :: a, b
+   logical :: r
+   r = a%num == b%num .and. a%den == b%den
+end function j2f_rat_eq
+
+pure function j2f_rat_lt(a, b) result(r)
+   type(j2f_rational), intent(in) :: a, b
+   logical :: r
+   r = a%num * b%den < b%num * a%den
+end function j2f_rat_lt
+""", deps=["j2f_rat"])
+
 helper("j2f_equal_i", """
 pure function j2f_equal_i(a, b) result(r)
    ! Julia a == b for integer vectors (same length and elements)

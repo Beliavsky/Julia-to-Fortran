@@ -1064,6 +1064,9 @@ class Translator:
             self.items.append(("script", s, file, line))
         elif h == "call" and call_name(s) == "include":
             arg = A(s)[1]
+            static = static_path(arg)
+            if static is not None:
+                arg = static
             if is_str(arg):
                 sub = Path(file).parent / arg
                 w = self.wanted(sub)
@@ -1321,6 +1324,54 @@ class Translator:
                     where[nm] = where[nm]
         elif is_expr(w, "comparison"):
             pass
+
+    def closures_to_structs(self):
+        """A function returning x -> ... that uses the function's own
+        variables (make_affine(a, b) = x -> a*x + b): the closure becomes a
+        struct of those values with a callable method, as Julia implements it."""
+        for name, ms in list(self.procs.items()):
+            for m in list(ms):
+                if m.body is None or m.ctor_of is not None:
+                    continue
+                rets = [r for r in walk(m.body) if is_expr(r, "return") and A(r) and is_expr(A(r)[0], "->")]
+                rs = real_stmts(m.body)
+                last = rs[-1] if rs else None
+                lams = [A(r)[0] for r in rets] + ([last] if is_expr(last, "->") else [])
+                if len(lams) != 1:
+                    continue
+                lam = lams[0]
+                lp = lambda_parts(lam)
+                if lp is None:
+                    continue
+                ps, body = lp
+                own = {q.jname for q in m.params} | {A(x)[0]["s"] for x in walk(m.body)
+                                                      if is_expr(x, "=") and is_sym(A(x)[0])}
+                captured = sorted(x for x in free_symbols(body, set(ps)) if x in own)
+                if not captured:
+                    continue
+                tn = f"Closure_{name}"
+                if tn in self.structs:
+                    continue
+                file, line = m.file, m.line
+                # the struct of captured values
+                self.collect_struct(file, {"h": "struct", "a": [False, {"s": tn}, {"h": "block", "a": [
+                    {"s": c} for c in captured]}]}, line)
+                k = next(i for i, it in enumerate(self.items) if it[0] == "proc" and it[1] is m)
+                st_item = self.items.pop()          # (collect_struct appended it)
+                self.items.insert(k, st_item)
+                # the function returns the struct
+                ctor = {"h": "call", "a": [{"s": tn}] + [{"s": c} for c in captured]}
+                for r in rets:
+                    r["a"] = [ctor]
+                if is_expr(last, "->"):
+                    A(m.body)[A(m.body).index(last)] = {"h": "return", "a": [ctor]}
+                # (f::Closure_X)(params...) = body with captured names as fields
+                fsym = {"s": "#clo"}
+                body2 = substitute(body, {c: {"h": ".", "a": [fsym, {"q": {"s": c}}]} for c in captured})
+                body2 = substitute(body2, {"#clo": {"s": "clo"}})
+                sig = {"h": "call", "a": [{"h": "::", "a": [{"s": "clo"}, {"s": tn}]}] + [{"s": q} for q in ps]}
+                self.collect_function(file, {"h": "function", "a": [sig, {"h": "block", "a": [
+                    {"ln": line}, body2]}]}, line)
 
     def collect_struct(self, file, s, line):
         mutable, name_node, body = A(s)
@@ -2921,6 +2972,18 @@ class Translator:
         body = ctx.proc.body if ctx.proc.body is not None else None
         if body is None or assignment_count(body, name) != 1:
             return None
+        cn = call_name(rhs)
+        if cn in self.procs and is_sym(A(rhs)[0]) and self.use_user_method(ctx, cn, split_call_args(rhs)[0]):
+            # b = f!(a, ...) where f! returns its argument a: b is a
+            pos, kw = split_call_args(rhs)
+            m = self.resolve(cn, [self.expr(ctx, x).ty for x in pos], len(kw))
+            if m is not None and m.kind == "subroutine" and m.ret_param is not None \
+                    and m.ret_param < len(pos) and is_sym(pos[m.ret_param]) \
+                    and ctx.lookup(pos[m.ret_param]["s"]) is not None:
+                sel = self.expr(ctx, pos[m.ret_param])
+                if (sel.ty.rank > 0 or sel.ty.base == "derived") and is_simple_designator(sel.code):
+                    self.call_stmt(ctx, rhs)
+                    return name, sel
         if call_name(rhs) == "view" and len(A(rhs)) >= 3:
             sel_node = {"h": "ref", "a": A(rhs)[1:]}
         elif is_expr(rhs, "macrocall") and (qname(A(rhs)[0]) or "") == "@view":
@@ -3521,7 +3584,8 @@ class Translator:
         closers = []
         if is_expr(var, "tuple") and len(A(var)) == 2 and all(is_sym(v) for v in A(var)):
             itn = A(it)[1] if call_name(it) == "pairs" and len(A(it)) == 2 else it
-            d = self.expr(ctx, itn)
+            d = self.peek(ctx, itn) if (is_sym(itn) or field_access(itn)) and getattr(self, "dict_types", None) \
+                else E("", UNK)
             kv = self.dict_kv(d.ty)
             if kv:
                 # for (k, v) in d: its keys and values in insertion order
@@ -3682,8 +3746,8 @@ class Translator:
                 ctx.var(lhs["s"]).shape_hint = sh
         if self.tuple_var_assign(ctx, lhs, rhs):
             return
-        if is_expr(lhs, "ref") and len(A(lhs)) >= 2:
-            bt = self.expr(ctx, A(lhs)[0]).ty
+        if is_expr(lhs, "ref") and len(A(lhs)) >= 2 and "setindex!" in self.procs:
+            bt = self.peek(ctx, A(lhs)[0]).ty
             if self.user_method_for("setindex!", bt) is not None:
                 # x[i] = v with the package's setindex! for x's type
                 args = [A(lhs)[0], rhs] + self.custom_index_args(ctx, A(lhs)[0], bt, A(lhs)[1:])
@@ -3699,7 +3763,8 @@ class Translator:
                     tv = self.lhs(ctx, t, v.ty)
                     ctx.emit(f"{tv.code} = {convert_to(E(v.fname, v.ty), tv.ty).code}")
             return
-        if is_expr(lhs, "ref") and len(A(lhs)) == 2:
+        if is_expr(lhs, "ref") and len(A(lhs)) == 2 and getattr(self, "dict_types", None) \
+                and self.dict_kv(self.peek(ctx, A(lhs)[0]).ty):
             d = self.expr(ctx, A(lhs)[0])
             kv = self.dict_kv(d.ty)
             if kv:
@@ -4372,6 +4437,35 @@ class Translator:
             p = self.f_sortperm(ctx, pos, kw)
             ctx.emit(f"{a.code} = {a.code}({p.code})")
             return
+        if name in ("seekstart", "seek", "close", "flush", "rewind") and pos:
+            e = self.iobuf_arg(ctx, pos[0])
+            if e is not None:
+                if name in ("seekstart", "rewind"):
+                    ctx.emit(f"{e.code}%pos = 1")
+                return
+        if name == "write" and len(pos) >= 2 and self.iobuf_arg(ctx, pos[0]) is not None:
+            self.print_stmt(ctx, pos, newline=False)
+            return
+        if name == "writedlm" and len(pos) >= 2 and self.iobuf_arg(ctx, pos[0]) is not None:
+            io = self.iobuf_arg(ctx, pos[0])
+            a = self.expr(ctx, pos[1])
+            d = self.str_arg(ctx, pos[2]) if len(pos) > 2 else E("achar(9)", STR)
+            h = "j2f_writedlm_i" if a.ty.base == "integer" else "j2f_writedlm_r"
+            self.helpers.add(h)
+            ctx.emit(f"call {h}({io.code}, {a.code}, {d.code})")
+            return
+        if name == "mktemp" and pos and is_expr(pos[0], "->"):
+            # mktemp() do path, io ... end: an in-memory buffer stands in for the file
+            ps, body = A(pos[0])
+            names = [x["s"] for x in (A(ps) if is_expr(ps, "tuple") else [ps]) if is_sym(x)]
+            if len(names) == 2:
+                self.uses_iobuf = True
+                pv = ctx.var(names[0], STR)
+                iov = ctx.var(names[1], Ty("derived", 0, "j2f_iobuf"))
+                ctx.emit(f'{pv.fname} = "j2f_buffer"')
+                ctx.emit(f'{iov.fname} = j2f_iobuf("", 1)')
+                self.block(ctx, body)
+                return
         if name == "shuffle!" and pos:
             g, rest = self.rng_arg(ctx, pos)
             a = self.expr(ctx, rest[0])
@@ -4566,6 +4660,8 @@ class Translator:
             return "*"
         if is_sym(n, "stderr"):
             return "0"
+        if is_sym(n) and ctx.lookup(n["s"]) is not None and ctx.lookup(n["s"]).ty.dname == "j2f_iobuf":
+            return "iobuf:" + ctx.lookup(n["s"]).fname
         if is_sym(n) and n["s"] in ctx.vars:
             prm = next((q for q in ctx.proc.params if q.jname == n["s"]), None) if ctx.proc else None
             declared_io = prm is not None and type_base_name(prm.tynode) in ("IO", "IOStream", "IOBuffer")
@@ -4577,6 +4673,21 @@ class Translator:
 
     def print_stmt(self, ctx, items, newline=True):
         unit = self.io_unit(ctx, items[0]) if items else None
+        if unit is not None and unit.startswith("iobuf:"):
+            # print(io, ...) into an IOBuffer: append the text
+            parts = []
+            for it in items[1:]:
+                if is_str(it):
+                    parts.append(fstring(it))
+                elif is_expr(it, "string"):
+                    parts.extend(fstring(x) if is_str(x) else self.to_str(ctx, self.expr(ctx, x)).code for x in A(it))
+                else:
+                    parts.append(self.to_str(ctx, self.expr(ctx, it)).code)
+            if newline:
+                parts.append("achar(10)")
+            self.helpers.add("j2f_io_write")
+            ctx.emit(f"call j2f_io_write({unit[6:]}, {' // '.join(parts) or '\"\"'})")
+            return
         if unit is not None:
             items = items[1:]
         if unit == "*":
@@ -4615,12 +4726,22 @@ class Translator:
         Julia's shortest form, true/false, [1, 2] for vectors), or None to
         print it as it is."""
         t = e.ty
+        if t.dname == "j2f_rational" and t.rank == 0:
+            return f'{e.code}%num, "//", {e.code}%den'
+        if t.dname == "date" and t.rank == 0:
+            self.helpers.add("j2f_date_str")
+            return f"j2f_date_str({e.code})"
+        if t.dname == "day" and t.rank == 0:
+            return f'{e.code}, " days"'
         if t.rank == 0 and t.base == "real":
             self.helpers.add("j2f_str_r")
             return f"j2f_str_r({e.code})"
         if t.rank == 0 and t.base == "logical":
             self.helpers.add("j2f_str_l")
-            return f"j2f_str_l({e.code})"
+            # (ieee_arithmetic's functions give logicals of the default kind of
+            # their own compilation: logical() makes the kind match)
+            code = f"logical({e.code})" if "ieee_" in e.code else e.code
+            return f"j2f_str_l({code})"
         if t.rank == 1 and t.base in ("real", "integer", "logical") and not t.dname:
             h = {"real": "j2f_show_r", "integer": "j2f_show_i", "logical": "j2f_show_l"}[t.base]
             self.helpers.add(h)
@@ -5092,6 +5213,18 @@ class Translator:
         k = self.expr(ctx, key)
         return E(f"{fn}({k.code})", vt)
 
+    def peek(self, ctx, n):
+        """The translation of n only to look at its type: statements it would
+        emit (hoisted calls, temporaries) and TODO notes are discarded."""
+        nlines, todos = len(ctx.lines), list(ctx.todos)
+        ctx.no_hoist = getattr(ctx, "no_hoist", 0) + 1
+        try:
+            return self.expr(ctx, n)
+        finally:
+            ctx.no_hoist -= 1
+            del ctx.lines[nlines:]
+            ctx.todos = todos
+
     def user_method_for(self, name, ty):
         """The package's own method name (getindex, setindex!, lastindex ...)
         for a first argument of struct type ty, if any."""
@@ -5120,8 +5253,8 @@ class Translator:
             x = self.expr(ctx, A(a[0])[1])
             i, j = self.expr(ctx, a[1]), self.expr(ctx, a[2])
             return E(f"({paren(j, P_ADD)} - 1) * size({x.code}, 1) + {paren(i, P_ADD)}", INT, P_ADD)
-        if len(a) >= 2 and not is_sym(a[0], "#bcarr"):
-            bt = self.expr(ctx, a[0]).ty
+        if len(a) >= 2 and not is_sym(a[0], "#bcarr") and "getindex" in self.procs:
+            bt = self.peek(ctx, a[0]).ty
             if self.user_method_for("getindex", bt) is not None:
                 # x[i] with the package's getindex for x's type
                 return self.user_call(ctx, "getindex", [a[0]] + self.custom_index_args(ctx, a[0], bt, a[1:]), [])
@@ -5135,7 +5268,7 @@ class Translator:
             if parts is not None and 1 <= int(a[1]["i"]) <= len(parts):
                 v = parts[int(a[1]["i"]) - 1][1]
                 return E(v.fname, v.ty)
-        if len(a) == 2:
+        if len(a) == 2 and getattr(self, "dict_types", None) and self.dict_kv(self.peek(ctx, a[0]).ty):
             d = self.expr(ctx, a[0])
             kv = self.dict_kv(d.ty)
             if kv:
@@ -5967,6 +6100,10 @@ class Translator:
             if fj not in st.ftys:
                 ctx.todo(f"{st.jname} has no field {fj}")
             self.note_sparse_field(ctx, st, fj, val)
+            if fj in st.ftys and not st.ftys[fj].known and dict(st.fields).get(fj) is None:
+                vt = self.expr(ctx, val).ty
+                if vt.known:
+                    st.ftys[fj] = vt      # an untyped field: the type of the values given it
             e = self.expr_as(ctx, val, st.ftys.get(fj, UNK))
             codes.append(f"{st.fnames.get(fj, translit(fj))}={e.code}" if use_kw else e.code)
         given = {fj for fj, _ in items}
@@ -6135,7 +6272,7 @@ class Translator:
     def overloaded(self, ctx, op, pos):
         """a op b with a user method of the operator for these types (an
         interface operator in Fortran), else None."""
-        a, b = self.expr(ctx, pos[0]), self.expr(ctx, pos[1])
+        a, b = self.peek(ctx, pos[0]), self.peek(ctx, pos[1])
         if op in FORTRAN_OPERATORS and (a.ty.base == "derived" or b.ty.base == "derived") \
                 and a.ty.rank == 0 and b.ty.rank == 0:
             fop = FORTRAN_OPERATORS[op][0]
@@ -6144,6 +6281,7 @@ class Translator:
                 if len(pt) == 2 and all(q is not None and q.base == t.base and (q.dname or "") == (t.dname or "")
                                         for q, t in zip(pt, (a.ty, b.ty))):
                     rt = m.ret_ty if m.ret_ty is not None and m.ret_ty.known else UNK
+                    a, b = self.expr(ctx, pos[0]), self.expr(ctx, pos[1])
                     prec = {"+": P_ADD, "-": P_ADD, "*": P_MUL, "/": P_MUL, "**": P_POW}.get(fop, P_CMP)
                     return E(f"{paren(a, prec)} {fop} {paren(b, prec + 0.5)}", rt, prec)
         return None
@@ -6180,7 +6318,7 @@ class Translator:
             if parent is not None and parent[0] == "reshape":
                 return ("vec", root, None)
             return ("vec", root, None) if rv.ty.rank == 1 else None
-        if rv.ty.rank == 2 and parent is None:
+        if rv.ty.rank == 2 and parent is None and not (is_expr(rhs, "'") and rv.ty.base == "complex"):
             return ("transpose", root, None)
         return None
 
@@ -6248,9 +6386,9 @@ class Translator:
         """a .op b where Julia expands singleton dimensions (a vector against a
         matrix, a 1xn row, reshape(x, 1, n, 1) ...): spread the operands to
         the common shape. None when no expansion is needed or known."""
-        ea, eb = self.expr(ctx, pos[0]), self.expr(ctx, pos[1])
-        ra, rb = ea.ty.rank, eb.ty.rank
-        if ra == 0 or rb == 0 or not ea.ty.known or not eb.ty.known:
+        pa, pb = self.peek(ctx, pos[0]), self.peek(ctx, pos[1])
+        ra, rb = pa.ty.rank, pb.ty.rank
+        if ra == 0 or rb == 0 or not pa.ty.known or not pb.ty.known:
             return None
         sa, sb = self.static_shape(ctx, pos[0]), self.static_shape(ctx, pos[1])
         r = max(ra, rb)
@@ -6260,6 +6398,7 @@ class Translator:
             return None
         if ra == rb and not any((x == 1) != (y == 1) for x, y in zip(sa, sb)):
             return None
+        ea, eb = self.expr(ctx, pos[0]), self.expr(ctx, pos[1])
         codes = []
         for e, sh, rk, other, osh, ork in ((ea, sa, ra, eb, sb, rb), (eb, sb, rb, ea, sa, ra)):
             code = e.code
@@ -6287,6 +6426,28 @@ class Translator:
             del ctx.vars["#bca"], ctx.vars["#bcb"]
 
     def operator(self, ctx, op, pos, dotted=False):
+        if op == "//" and len(pos) == 2:
+            a, b = self.expr(ctx, pos[0]), self.expr(ctx, pos[1])
+            self.uses_rational = True
+            return self.helper_call("j2f_rat", f"j2f_rat({a.code}, {b.code})", Ty("derived", 0, "j2f_rational"))
+        if len(pos) == 2 and not dotted and op in ("+", "-", "*", "/", "==", "<") and getattr(
+                self, "uses_rational", False) and "j2f_rational" in (
+                self.peek(ctx, pos[0]).ty.dname, self.peek(ctx, pos[1]).ty.dname):
+            ea, eb = self.expr(ctx, pos[0]), self.expr(ctx, pos[1])
+            if True:
+                # rationals: the operators defined for j2f_rational
+                if ea.ty.dname != "j2f_rational":
+                    ea = E(f"j2f_rat({ea.code}, 1)", Ty("derived", 0, "j2f_rational"))
+                if eb.ty.dname != "j2f_rational":
+                    eb = E(f"j2f_rat({eb.code}, 1)", Ty("derived", 0, "j2f_rational"))
+                self.helpers.update({"j2f_rat", "j2f_rat_ops"})
+                prec = {"+": P_ADD, "-": P_ADD, "*": P_MUL, "/": P_MUL}.get(op, P_CMP)
+                t = LOG if op in ("==", "<") else Ty("derived", 0, "j2f_rational")
+                return E(f"{paren(ea, prec)} {op} {paren(eb, prec + 0.5)}", t, prec)
+        if len(pos) == 2 and not dotted and op in ("+", "-"):
+            r = self.date_op(ctx, op, pos)
+            if r is not None:
+                return r
         if dotted and len(pos) == 2 and op in ("+", "-", "*", "/", "^", "==", "!=", "<", ">", "<=", ">=", "&", "|") \
                 and not getattr(ctx, "no_hoist", 0):
             r = self.broadcast_expand(ctx, op, pos)
@@ -7391,6 +7552,12 @@ class Translator:
 
     def f_float(self, ctx, pos, kw):
         e = self.expr(ctx, pos[0])
+        if e.ty.dname == "j2f_rational":
+            if not is_simple_designator(e.code) and not getattr(ctx, "no_hoist", 0):
+                tv = ctx.tmp(e.ty, "rat")
+                ctx.emit(f"{tv.fname} = {e.code}")
+                e = E(tv.fname, e.ty)
+            return E(f"real({e.code}%num, dp) / {e.code}%den", REAL, P_MUL)
         return convert_to(e, REAL.r(e.ty.rank), explicit=True)
 
     def f_convert(self, ctx, pos, kw):
@@ -7848,6 +8015,12 @@ class Translator:
     def f_readline(self, ctx, pos, kw):
         if not pos:
             return self.helper_call("j2f_readline", "j2f_readline()", STR)
+        e = self.iobuf_arg(ctx, pos[0])
+        if e is not None and not getattr(ctx, "no_hoist", 0):
+            tv = ctx.tmp(STR, "line")
+            self.helpers.add("j2f_io_readline")
+            ctx.emit(f"call j2f_io_readline({e.code}, {tv.fname})")
+            return E(tv.fname, STR)
         return None
 
     def f_ncodeunits(self, ctx, pos, kw):
@@ -7877,6 +8050,8 @@ class Translator:
         """A value as character: Julia string(x) or "$x"."""
         if e.ty.base == "character":
             return e
+        if e.ty.dname == "date" and e.ty.rank == 0:
+            return self.helper_call("j2f_date_str", f"j2f_date_str({e.code})", STR)
         if e.ty.rank == 0:
             h = {"integer": "j2f_str_i", "real": "j2f_str_r", "logical": "j2f_str_l"}.get(e.ty.base)
             if h:
@@ -7949,7 +8124,13 @@ class Translator:
         """a[mask] .= v with a logical mask: where (mask) a = v."""
         if not (is_expr(lhs, "ref") and len(A(lhs)) == 2):
             return False
-        m = self.expr(ctx, A(lhs)[1])
+        ix = A(lhs)[1]
+        if call_name(ix) == ":" or is_int(ix) or any(is_sym(x, "end") or is_sym(x, "begin") for x in walk(ix)):
+            return False      # an index or a range, not a mask
+        pm = self.peek(ctx, ix)
+        if pm.ty.base != "logical" or pm.ty.rank != 1:
+            return False
+        m = self.expr(ctx, ix)
         if m.ty.base != "logical" or m.ty.rank != 1:
             return False
         a = self.expr(ctx, A(lhs)[0])
@@ -8199,6 +8380,111 @@ end function {dn}_new""",
         e = as_real(self.expr(ctx, pos[0]))
         return E(f"sign(1.0_dp, {e.code}) < 0.0_dp", LOG, P_CMP)
 
+    # ---- IOBuffer
+    def f_IOBuffer(self, ctx, pos, kw):
+        self.uses_iobuf = True
+        text = self.str_arg(ctx, pos[0]).code if pos else '""'
+        return E(f"j2f_iobuf({text}, 1)", Ty("derived", 0, "j2f_iobuf"))
+
+    def iobuf_arg(self, ctx, n):
+        e = self.expr(ctx, n)
+        return e if e.ty.dname == "j2f_iobuf" else None
+
+    def f_eof(self, ctx, pos, kw):
+        e = self.iobuf_arg(ctx, pos[0]) if pos else None
+        if e is not None:
+            return E(f"{e.code}%pos > len({e.code}%s)", LOG, P_CMP)
+        return None
+
+    def f_take_b(self, ctx, pos, kw):
+        e = self.iobuf_arg(ctx, pos[0]) if pos else None
+        if e is not None:
+            return E(f"{e.code}%s", STR)
+        return None
+
+    def f_String(self, ctx, pos, kw):
+        if len(pos) == 1:
+            return self.str_arg(ctx, pos[0])
+        return None
+
+    def f_readdlm(self, ctx, pos, kw):
+        e = self.iobuf_arg(ctx, pos[0]) if pos else None
+        if e is not None and len(pos) >= 2:
+            d = self.str_arg(ctx, pos[1])
+            return self.helper_call("j2f_readdlm", f"j2f_readdlm({e.code}, {d.code})", REAL.r(2))
+        return None
+
+    def f_eachline(self, ctx, pos, kw):
+        e = self.iobuf_arg(ctx, pos[0]) if pos else None
+        if e is not None:
+            self.uses_strings = True
+            return self.helper_call("j2f_io_lines", f"j2f_io_lines({e.code})", STRV)
+        return None
+
+    # ---- Dates: a Date is its day number (as Julia's Dates.value)
+    def f_Date(self, ctx, pos, kw):
+        es = [self.expr(ctx, a) for a in pos]
+        if len(es) == 3:
+            return self.helper_call("j2f_date", f"j2f_date({es[0].code}, {es[1].code}, {es[2].code})", Ty("integer", 0, "date"))
+        return None
+
+    def f_Day(self, ctx, pos, kw):
+        return E(self.expr(ctx, pos[0]).code, Ty("integer", 0, "day"))
+
+    def f_Month(self, ctx, pos, kw):
+        return E(self.expr(ctx, pos[0]).code, Ty("integer", 0, "month"))
+
+    def f_Year(self, ctx, pos, kw):
+        return E(f"12 * {paren(self.expr(ctx, pos[0]), P_MUL)}", Ty("integer", 0, "month"), P_MUL)
+
+    def f_value(self, ctx, pos, kw):
+        e = self.expr(ctx, pos[0])
+        return E(e.code, INT, e.prec) if e.ty.dname in ("date", "day", "month") else None
+
+    def f_isleapyear(self, ctx, pos, kw):
+        e = self.expr(ctx, pos[0])
+        if e.ty.dname == "date":
+            e = self.helper_call("j2f_date_year", f"j2f_date_year({e.code})", INT)
+        return self.helper_call("j2f_isleapyear", f"j2f_isleapyear({e.code})", LOG)
+
+    def date_part(self, ctx, pos, part):
+        e = self.expr(ctx, pos[0])
+        return self.helper_call(f"j2f_date_{part}", f"j2f_date_{part}({e.code})", INT)
+
+    def f_year(self, ctx, pos, kw):
+        return self.date_part(ctx, pos, "year")
+
+    def f_month(self, ctx, pos, kw):
+        return self.date_part(ctx, pos, "month")
+
+    def f_day(self, ctx, pos, kw):
+        return self.date_part(ctx, pos, "day")
+
+    def f_dayofweek(self, ctx, pos, kw):
+        e = self.expr(ctx, pos[0])
+        return E(f"modulo({e.code} - 1, 7) + 1", INT, P_ADD)
+
+    def date_op(self, ctx, op, pos):
+        if self.peek(ctx, pos[0]).ty.dname != "date":
+            return None
+        a, b = self.expr(ctx, pos[0]), self.expr(ctx, pos[1])
+        if b.ty.dname == "day" and op in ("+", "-"):
+            return E(f"{paren(a, P_ADD)} {op} {paren(b, P_ADD + 0.5)}", Ty("integer", 0, "date"), P_ADD)
+        if b.ty.dname == "month" and op in ("+", "-"):
+            n = b.code if op == "+" else f"-{paren(b, P_UNARY)}"
+            return self.helper_call("j2f_date_addmonths", f"j2f_date_addmonths({a.code}, {n})", Ty("integer", 0, "date"))
+        if b.ty.dname == "date" and op == "-":
+            return E(f"{paren(a, P_ADD)} - {paren(b, P_ADD + 0.5)}", Ty("integer", 0, "day"), P_ADD)
+        return None
+
+    def f_numerator(self, ctx, pos, kw):
+        e = self.expr(ctx, pos[0])
+        return E(f"{e.code}%num", INT) if e.ty.dname == "j2f_rational" else e
+
+    def f_denominator(self, ctx, pos, kw):
+        e = self.expr(ctx, pos[0])
+        return E(f"{e.code}%den", INT) if e.ty.dname == "j2f_rational" else E("1", INT)
+
     def f_isequal(self, ctx, pos, kw):
         if len(pos) == 2:
             x, y = self.expr(ctx, pos[0]), self.expr(ctx, pos[1])
@@ -8406,6 +8692,7 @@ end function {dn}_new""",
         key, ast = self.load(self.main_file)
         self.main_file = key
         self.collect(key, ast)
+        self.closures_to_structs()
         if self.infer_script is not None:
             # a driver that does `using Pkg` reports Pkg's methods too
             mods = [self.module_name] if self.module_name else []
@@ -8536,6 +8823,22 @@ end function {dn}_new""",
             mod.append("")
             mod.extend(FACTORIZATIONS[dn][0].split("\n"))
             public.append(dn)
+        if getattr(self, "uses_rational", False):
+            mod.append("")
+            mod.extend(["type :: j2f_rational", "   ! a Julia Rational{Int}, in lowest terms with den > 0",
+                        "   integer :: num = 0, den = 1", "end type j2f_rational"])
+            public.append("j2f_rational")
+            if "j2f_rat_ops" in self.helpers:
+                for fop, fn in (("+", "add"), ("-", "sub"), ("*", "mul"), ("/", "div"), ("==", "eq"),
+                                ("<", "lt")):
+                    mod.extend([f"interface operator({fop})", f"   module procedure j2f_rat_{fn}",
+                                f"end interface operator({fop})"])
+                    public.append(f"operator({fop})")
+        if getattr(self, "uses_iobuf", False):
+            mod.append("")
+            mod.extend(["type :: j2f_iobuf", "   ! a Julia IOBuffer: its text and the read position",
+                        "   character(len=:), allocatable :: s", "   integer :: pos = 1", "end type j2f_iobuf"])
+            public.append("j2f_iobuf")
         if getattr(self, "uses_rng", False) or "j2f_rng_new" in self.helpers:
             mod.append("")
             mod.extend(["type :: j2f_rng", "   ! a random number generator (xorshift64; not Julia's stream)",
@@ -8637,7 +8940,14 @@ end function {dn}_new""",
         if self.helpers:
             # helpers are used by the main program too
             idx = mod.index("private")
-            mod.insert(idx + 2, "public :: " + ", ".join(sorted(self.helpers)))
+            # (a helper entry may hold several procedures: its public names
+            # are those of its functions and subroutines)
+            names = []
+            for h in sorted(self.helpers):
+                found = re.findall(r"^\s*(?:(?:pure|elemental|recursive)\s+)*(?:function|subroutine)\s+(\w+)",
+                                   j2f_helpers.HELPERS[h], re.M)
+                names.extend(found or [h])
+            mod.insert(idx + 2, "public :: " + ", ".join(dict.fromkeys(names)))
         if self.split:
             files = {f"{self.module_name}.f90": finish_lines(mod)}
             by_file = {}
@@ -8669,6 +8979,8 @@ end function {dn}_new""",
         prefix = "pure " if getattr(p, "pure", False) else ""
         if p.elemental and p.kind == "function" and p.family is None:
             prefix = "elemental "
+        if getattr(p, "recursive", False):
+            prefix = "recursive " + prefix
         head = f"{prefix}module {p.kind} {p.fname}({', '.join(dummies)}){result_line}"
         out = wrap_line(head)
         out.extend(sig)
@@ -8700,6 +9012,8 @@ end function {dn}_new""",
                 if c == name:
                     lines = chunks[k][1]
                     lines[0] = "recursive " + lines[0]
+                    if chunks[k][2] is not None:
+                        chunks[k][2].recursive = True
                     break
                 if c not in seen:
                     seen.add(c)
@@ -8862,7 +9176,7 @@ end subroutine {bx}_push""".split("\n")
 # Helpers used by the translator
 # --------------------------------------------------------------------------
 
-OPS = {"+", "-", "*", "/", "\\", "^", "÷", "%", "==", "!=", "≠", "<", "<=", "≤", ">",
+OPS = {"+", "-", "*", "/", "//", "\\", "^", "÷", "%", "==", "!=", "≠", "<", "<=", "≤", ">",
        ">=", "≥", "===", "!==", "!", "&", "|", "⊻", "xor", ":", "<<", ">>", "~", "√",
        "in", "∈", "∉"}
 CMP_OPS = {"==": "==", "!=": "/=", "≠": "/=", "<": "<", "<=": "<=", "≤": "<=", ">": ">",
@@ -9165,6 +9479,21 @@ def rename_callee(sig, name):
     if is_expr(sig, "call"):
         return {"h": "call", "a": [{"s": name}] + A(sig)[1:]}
     return sig
+
+
+def static_path(n):
+    """A path known at translation time: a string, joinpath of strings and
+    @__DIR__ (the including file's directory), else None."""
+    if is_str(n):
+        return n
+    if is_expr(n, "macrocall") and qname(A(n)[0]) == "@__DIR__":
+        return "."
+    if call_name(n) == "joinpath":
+        parts = [static_path(x) for x in A(n)[1:]]
+        if None in parts:
+            return None
+        return "/".join(x for x in parts if x != ".") or "."
+    return None
 
 
 def let_statements(ctx, n):
