@@ -238,6 +238,12 @@ python julia_to_fortran.py examples/infer/infer_lib.jl --infer examples/infer/in
 * `proc_errors.py file.f90`: compiles a translation with
   `gfortran -fsyntax-only` and lists each procedure with its number of
   compile errors and TODO marks, to show where manual work is needed.
+* `package_report.py path/to/Package/src/Package.jl --infer driver.jl
+  --project env`: translates a whole package and counts its procedures, those
+  that compile and those that also have no TODO marks, and lists the most
+  frequent compile errors and TODO marks (the constructs to work on next).
+  `examples/infer/` has drivers for Krylov, QuadGK, Roots, SpecialFunctions,
+  Loess and COSMO.
 
 ## Results so far
 

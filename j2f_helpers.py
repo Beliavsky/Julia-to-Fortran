@@ -2581,6 +2581,28 @@ elemental function j2f_isqrt(n) result(r)
 end function j2f_isqrt
 """)
 
+helper("j2f_time_ns", """
+function j2f_time_ns() result(ns)
+   ! time_ns(): a clock reading in nanoseconds
+   integer(selected_int_kind(18)) :: ns, now, rate
+   call system_clock(now, rate)
+   ns = int(real(now, kind(1.0d0)) / real(rate, kind(1.0d0)) * 1.0d9, selected_int_kind(18))
+end function j2f_time_ns
+""")
+
+helper("j2f_evalpoly", """
+pure function j2f_evalpoly(x, p) result(y)
+   ! evalpoly(x, p): p(1) + p(2)*x + p(3)*x^2 + ... by Horner's rule
+   real(dp), intent(in) :: x, p(:)
+   real(dp) :: y
+   integer :: k
+   y = 0.0_dp
+   do k = size(p), 1, -1
+      y = p(k) + x * y
+   end do
+end function j2f_evalpoly
+""")
+
 helper("j2f_timer_new", """
 function j2f_timer_new() result(t)
    ! TimerOutput(): a timer started now

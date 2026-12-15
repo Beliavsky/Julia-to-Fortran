@@ -127,6 +127,40 @@ def real_stmts(n):
     return [s for s in stmts_of(n) if not is_line(s)]
 
 
+def horner(x, coefs):
+    """c0 + x*(c1 + x*(c2 + ...)) as a Julia AST: evalpoly(x, (c0, c1, ...))."""
+    acc = coefs[-1]
+    for c in reversed(coefs[:-1]):
+        acc = {"h": "call", "a": [{"s": "+"}, c, {"h": "call", "a": [{"s": "*"}, x, acc]}]}
+    return acc
+
+
+def normalize(n):
+    """Rewrite constructs that are shorthand for others, everywhere in an AST:
+    x |> f becomes f(x); @evalpoly(x, c...) and evalpoly(x, (c...)) become
+    Horner's rule."""
+    if isinstance(n, list):
+        return [normalize(x) for x in n]
+    if not isinstance(n, dict):
+        return n
+    if "a" in n:
+        n["a"] = [normalize(x) for x in n["a"]]
+    h = n.get("h")
+    if h == "call" and n["a"] and is_sym(n["a"][0], "|>") and len(n["a"]) == 3:
+        f, x = n["a"][2], n["a"][1]
+        if is_expr(f, "->"):
+            return n     # an anonymous function: left for the translator
+        return {"h": "call", "a": [f, x]}
+    if h == "macrocall" and n["a"] and (qname(n["a"][0]) or "") == "@evalpoly":
+        rest = [a for a in n["a"][1:] if not is_line(a)]
+        if len(rest) >= 2:
+            return horner(rest[0], rest[1:])
+    if h == "call" and len(n["a"]) == 3 and (qname(n["a"][0]) or "") == "evalpoly" \
+            and is_expr(n["a"][2], "tuple") and n["a"][2]["a"]:
+        return horner(n["a"][1], n["a"][2]["a"])
+    return n
+
+
 def qname(n):
     """Name of a function reference: f, Base.f, LinearAlgebra.f -> 'f'."""
     if is_sym(n):
@@ -136,6 +170,13 @@ def qname(n):
         if is_sym(q):
             return q["s"]
     return None
+
+
+def is_called(body, name):
+    """True if body calls name: name(...) or name.(...)."""
+    return any(call_name(x) == name or (is_expr(x, ".") and len(A(x)) == 2 and is_sym(A(x)[0], name)
+                                        and is_expr(A(x)[1], "tuple"))
+               for x in walk(body))
 
 
 def call_name(n):
@@ -928,6 +969,7 @@ class Translator:
         self.lambda_names = {}   # id of a closure node -> its internal procedure's name
         self.internal_by_dname = {}  # "host.name" -> that Proc
         self.ifaces = {}         # abstract interface name -> internal Proc it describes
+        self.fn_ifaces = {}      # j2f_fn_<types> -> (argument types, result type)
         self.infer_script = None  # --infer: script to run for Julia's inferred types
         self.split = False       # --split: submodules, one per Julia file
         self.replace = {}        # --replace: Julia function name -> Fortran procedure
@@ -957,7 +999,7 @@ class Translator:
         key = str(path)
         self.sources[key] = path.read_text(encoding="utf-8").split("\n")
         self.comments.add(key, d["comments"])
-        return key, d["ast"]
+        return key, normalize(d["ast"])
 
     def wanted(self, path):
         """Apply --only / --exclude glob patterns to an included file.
@@ -2610,6 +2652,12 @@ class Translator:
         # usage hints for untyped parameters
         for prm in p.params:
             v = ctx.vars[prm.jname]
+            if v.ty.base in ("real", "integer", "logical", "unknown") and v.ty.rank == 0 \
+                    and is_called(p.body, prm.jname):
+                # a number is never called: this is a function (a default
+                # type from a call site, or inference of a closure)
+                v.ty = Ty("function")
+                prm.is_fn = True
             if not v.ty.known:
                 r = index_rank_hint(p.body, prm.jname)
                 base = "integer" if used_as_index(p.body, prm.jname) else "real"
@@ -2769,6 +2817,8 @@ class Translator:
                     dl = f"   procedure({iface}) :: {dname}"
                 elif ty.dname:
                     dl = f"   procedure({ty.dname}) :: {dname}"
+                elif getattr(prm, "fn_iface", None):
+                    dl = f"   procedure({prm.fn_iface}) :: {dname}"
                 else:
                     dl = f"   external :: {dname}   ! j2f: no call passes it a function to take the interface from"
                 decls.append(dl)
@@ -3034,6 +3084,9 @@ class Translator:
     def stmt(self, ctx, s, is_last=False):
         """Translate one statement; an internal error becomes a TODO mark."""
         saved_ind, saved_loop, saved_end = ctx.ind, ctx.loop_depth, list(ctx.end_stack)
+        # types peeked in one statement stay valid until it ends (a statement
+        # nested in it may change them: the enclosing one starts afresh)
+        ctx.peek_store = {}
         try:
             self.stmt_(ctx, s, is_last)
         except RecursionError:
@@ -3044,6 +3097,8 @@ class Translator:
             ctx.flush_todos()
             if self.debug:
                 raise
+        finally:
+            ctx.peek_store = {}
 
     def stmt_(self, ctx, s, is_last=False):
         h = hd(s)
@@ -4874,6 +4929,17 @@ class Translator:
 
     # ---- expressions
     def expr(self, ctx, n):
+        cache = getattr(ctx, "peek_cache", None)
+        if cache is None or not isinstance(n, dict):
+            return self._expr(ctx, n)
+        hit = cache.get(id(n))
+        if hit is not None and hit[0] is n:
+            return hit[1]
+        r = self._expr(ctx, n)
+        cache[id(n)] = (n, r)
+        return r
+
+    def _expr(self, ctx, n):
         if isinstance(n, bool):
             return E(".true." if n else ".false.", LOG)
         if n is None:
@@ -5235,10 +5301,19 @@ class Translator:
         emit (hoisted calls, temporaries) and TODO notes are discarded."""
         nlines, todos = len(ctx.lines), list(ctx.todos)
         ctx.no_hoist = getattr(ctx, "no_hoist", 0) + 1
+        # within a peek, each node is translated once: an operator peeks its
+        # operands and then translates them, which would otherwise cost
+        # 2**depth for nested arithmetic
+        outer = getattr(ctx, "peek_cache", None) is None
+        if outer:
+            store = getattr(ctx, "peek_store", None)
+            ctx.peek_cache = store if store is not None else {}
         try:
             return self.expr(ctx, n)
         finally:
             ctx.no_hoist -= 1
+            if outer:
+                ctx.peek_cache = None
             del ctx.lines[nlines:]
             ctx.todos = todos
 
@@ -5631,6 +5706,13 @@ class Translator:
                     ctx.no_hoist -= 1
                     del ctx.vars["#bcarr"]
                 return E(f"[({e.code}, {iv.fname} = 1, size({x.code}))]", e.ty.r(1))
+        if name in ctx.vars and ctx.vars[name].ty.base == "function":
+            # f.(xs) for a procedure argument f
+            ctx.bcast_fn = True
+            try:
+                return self.call(ctx, call)
+            finally:
+                ctx.bcast_fn = False
         if name in self.procs:
             for m in self.procs[name]:
                 if m.kind == "function" and all(p.ty is None or p.ty.rank == 0 for p in m.params):
@@ -5745,14 +5827,23 @@ class Translator:
             # call through a procedure argument
             v = ctx.vars[name]
             target = self.proc_by_fname(v.ty.dname)
+            bcast, ctx.bcast_fn = getattr(ctx, "bcast_fn", False), False
             es = [self.expr(ctx, a) for a in pos]
             # this call is a call site of every function passed for this argument
             prm = next((q for q in ctx.proc.params if q.jname == name), None) if ctx.proc else None
             for fn_name in (getattr(prm, "fvalues", None) or {v.ty.dname}):
                 tp = self.proc_by_fname(fn_name)
                 if tp is not None:
-                    self.call_args(ctx, tp, pos, [], es)
+                    # f.(xs) calls the function on the elements
+                    self.call_args(ctx, tp, pos, [], [E(e.code, e.ty.elem()) for e in es] if bcast else es)
+            if target is None and not getattr(prm, "fvalues", None) and prm is not None and es \
+                    and all(e.ty.base in ("real", "integer", "complex", "logical") for e in es):
+                return self.call_user_function(ctx, v, prm, es)
             rt = target.ret_ty if target is not None else UNK
+            if bcast and any(e.ty.rank > 0 for e in es):
+                if target is None or rt.rank == 0:
+                    rt = rt if rt.known else REAL
+                return self.call_elementwise(ctx, v, prm, es, rt.elem())
             return E(f"{v.fname}({', '.join(e.code for e in es)})", rt)
         if name in HOF_NAMES and pos:
             r = self.hof(ctx, name, pos, kw)
@@ -5799,6 +5890,39 @@ class Translator:
         es = [self.expr(ctx, a) for a in pos]
         ctx.todo(f"unknown function {name}")
         return E(f"{translit(name)}({', '.join(e.code for e in es)})", UNK)
+
+    def call_user_function(self, ctx, v, prm, es):
+        """f(x, ...) for a procedure argument f that the package's caller
+        supplies: its interface (an abstract interface j2f_fn_<types>) takes
+        scalars of the argument types and returns real(dp) (complex(dp) if
+        an argument is complex). f.(x) on an array becomes an implied do."""
+        codes = {"real": "r", "integer": "i", "complex": "c", "logical": "l"}
+        rt = Ty("complex") if any(e.ty.base == "complex" for e in es) else REAL
+        name = "j2f_fn_" + "".join(codes[e.ty.base] for e in es) + "_" + codes[rt.base]
+        # the types of the latest analysis round
+        prm.fn_iface = name
+        self.fn_ifaces[name] = ([e.ty.elem() for e in es], rt)
+        return self.call_elementwise(ctx, v, prm, es, rt)
+
+    def call_elementwise(self, ctx, v, prm, es, rt):
+        """v(es...) for a procedure argument with scalar dummies: f.(x) on a
+        vector x becomes [(f(x(i)), i = 1, size(x))]."""
+        arrays = [e for e in es if e.ty.rank > 0]
+        if not arrays:
+            return E(f"{v.fname}({', '.join(e.code for e in es)})", rt)
+        if len(arrays) > 1 or arrays[0].ty.rank != 1:
+            ctx.todo(f"{prm.jname}.(...) on several arrays or a matrix")
+            return E(f"{v.fname}({', '.join(e.code for e in es)})", rt.r(arrays[0].ty.rank))
+        a = arrays[0]
+        if not re.fullmatch(r"[A-Za-z]\w*(%\w+)*", a.code):
+            t = ctx.tmp(a.ty, "arg")
+            ctx.emit(f"{t.fname} = {a.code}")
+            acode = t.fname
+        else:
+            acode = a.code
+        iv = ctx.tmp(INT, "i").fname
+        args = [f"{acode}({iv})" if e is a else e.code for e in es]
+        return E(f"[({v.fname}({', '.join(args)}), {iv} = 1, size({acode}))]", rt.r(1))
 
     def expr_as(self, ctx, n, t):
         """Translate n as a value of type t: like convert_to(expr(n), t), and
@@ -7025,6 +7149,27 @@ class Translator:
 
     def f_zero(self, ctx, pos, kw):
         return self.typed_const(ctx, pos, "0")
+
+    def f_oneunit(self, ctx, pos, kw):
+        return self.typed_const(ctx, pos, "1")
+
+    def f_isinteger(self, ctx, pos, kw):
+        e = self.expr(ctx, pos[0])
+        if e.ty.base == "integer":
+            return E(".true.", LOG)
+        return E(f"({paren(e, P_CMP)} == aint({e.code}))", LOG.r(e.ty.rank))
+
+    def f_time_ns(self, ctx, pos, kw):
+        self.helpers.add("j2f_time_ns")
+        return E("j2f_time_ns()", INT)
+
+    def f_evalpoly(self, ctx, pos, kw):
+        # evalpoly(x, p) with p a vector (a tuple of coefficients is rewritten
+        # to Horner's rule when the AST is loaded)
+        x, c = as_real(self.expr(ctx, pos[0])), self.expr(ctx, pos[1])
+        if c.ty.rank != 1 or x.ty.rank != 0:
+            return None
+        return self.helper_call("j2f_evalpoly", f"j2f_evalpoly({x.code}, {as_real(c).code})", REAL)
 
     def f_one(self, ctx, pos, kw):
         return self.typed_const(ctx, pos, "1")
@@ -8917,6 +9062,21 @@ end function {dn}_new""",
         if gdecls:
             mod.append("")
             mod.extend(gdecls)
+        used = {getattr(q, "fn_iface", None) for ms in self.procs.values() for m in ms for q in m.params}
+        for iface, (ats, rt) in self.fn_ifaces.items():
+            if iface not in used:
+                continue
+            dummies = [f"x{k + 1}" for k in range(len(ats))]
+            mod.append("")
+            mod.append("abstract interface")
+            mod.append(f"   function {iface}({', '.join(dummies)}) result(y)")
+            mod.append("      import")
+            for d, t in zip(dummies, ats):
+                mod.append(f"      {t.decl()}, intent(in) :: {d}")
+            mod.append(f"      {rt.decl()} :: y")
+            mod.append(f"   end function {iface}")
+            mod.append("end interface")
+            public.append(iface)
         for iface, ip in self.ifaces.items():
             if ip.sig is None:
                 continue
@@ -9065,7 +9225,8 @@ end function {dn}_new""",
                 continue
             if getattr(p, "globals", None):
                 continue      # it uses module (global) variables
-            if any(prm.ty is not None and prm.ty.base == "function" for prm in p.params):
+            if any((prm.ty is not None and prm.ty.base == "function") or getattr(prm, "is_fn", False)
+                   for prm in p.params):
                 continue
             if p.kind == "function" and any(v == "inout" for v in p.intents.values()):
                 continue
@@ -9073,6 +9234,10 @@ end function {dn}_new""",
             if any(re.match(r"\s*(print|write|read|open|close|stop|go\s*to)\b", ln, re.I) for ln in body):
                 continue
             if any(", pointer ::" in ln or ", target ::" in ln for ln in body):
+                continue
+            # a polymorphic allocatable result or local (F2018 C1585, C1588)
+            if any(re.match(r"\s*class\s*\(", ln, re.I) and "allocatable" in ln.lower()
+                   and "intent(in)" not in ln.lower() for ln in body):
                 continue
             cands[p.fname.lower()] = (k, p, body)
         impure = {h.lower() for h in self.helpers
