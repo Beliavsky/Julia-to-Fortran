@@ -39,11 +39,15 @@ that can be compiled and run.
 | `--infer [SCRIPT]` | run SCRIPT (default: the source itself) in Julia and use the concrete types Julia inferred for the methods it called (see below). **This executes the code.** |
 | `--replace NAME=PROC` | call the Fortran procedure PROC wherever the Julia function NAME is called, and do not translate NAME (for example `--replace _get_amd_ordering=j2f_amd` for QDLDL, whose AMD ordering is a C library) |
 | `--real-kind single\|double\|quad` | kind of `real(dp)`; Julia's `Float64` is `double` |
+| `--int32` | translate Julia's `Int` as default `integer` instead of the 64-bit `integer(ik)` (for example to call a library that takes default integers) |
 | `--debug` | stop at the first internal error instead of writing a TODO |
 
-For 64-bit default integers (Julia's `Int`), compile with
-`-fdefault-integer-8` (gfortran) or `-i8` (Intel); the generated code and
-helpers use default integers throughout.
+Julia's `Int` is 64 bits, so integers become `integer(ik)`, with
+`ik = selected_int_kind(18)` declared next to `dp`; no compiler option is
+needed. Where Fortran requires integer kinds to match (actual arguments,
+`mod`/`max`/`min`/`merge`, array constructors, `allocate(..., source=)`),
+default-kind integers such as literals and `size()` results are given the
+kind ik (`3_ik`, `int(size(a), ik)`, `[integer(ik) :: 1, n]`).
 
 ## What is translated
 
@@ -157,8 +161,7 @@ helpers use default integers throughout.
   `qr`, symmetric `eigen`, `svd`, `rank`, `cross`, `norm`, matrix powers)
   without LAPACK, random numbers with generator objects (`rand`, `randn`,
   `randperm`, `shuffle!`; a different stream from Julia's)
-* Julia's `Int` is 64 bits: compile with `-fdefault-integer-8` (gfortran)
-  when a program needs integers beyond 32 bits
+* Julia's `Int` is 64 bits, and so are the translated integers (`integer(ik)`)
 
 **Also**: a `# j2f: skip` comment on the line before a definition marks it as
 Julia-only (not translated); Unicode names are transliterated (`αmax` becomes `alphamax`); names
@@ -241,7 +244,7 @@ python julia_to_fortran.py examples/infer/infer_lib.jl --infer examples/infer/in
 * A corpus of 200 general Julia test programs (scalars, control flow,
   functions, arrays, matrices, strings and I/O, types and collections, math,
   linear algebra, statistics and random numbers, algorithms, numerical
-  methods, modules and advanced features, applied programs): 190 translate,
+  methods, modules and advanced features, applied programs): 191 translate,
   compile and print the same output as Julia. The rest use BigInt/BigFloat,
   macros, `missing`, `Int8`/`UInt8` wraparound, type-changing variables or
   shared mutable references.

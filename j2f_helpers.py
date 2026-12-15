@@ -1674,7 +1674,7 @@ helper("j2f_args", """
 function j2f_args() result(a)
    ! Julia ARGS: the command-line arguments
    type(j2f_string), allocatable :: a(:)
-   integer :: i, n
+   integer(kind(0)) :: i, n   ! (get_command_argument takes default integers)
    character(len=:), allocatable :: buf
    allocate(a(command_argument_count()))
    do i = 1, size(a)

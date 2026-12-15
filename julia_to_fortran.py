@@ -335,7 +335,7 @@ class Ty:
     def decl(self, dummy=False):
         b = self.base
         if b == "integer":
-            return "integer"
+            return "integer(ik)" if INT64 else "integer"
         if b == "logical":
             return "logical"
         if b == "complex":
@@ -484,6 +484,23 @@ end type j2f_svd""", {"U": ("%U", Ty("real", 2)), "S": ("%S", Ty("real", 1)), "V
 TIMER = Ty("derived", 0, "j2f_timer")
 
 REAL_KINDS = {"double": "kind(1.0d0)", "single": "kind(1.0)", "quad": "selected_real_kind(33)"}
+
+# Julia's Int is 64 bits: integers are integer(ik) with ik a 64-bit kind
+# (--int32 gives default integers instead). Set by Translator.translate.
+INT64 = True
+
+
+def ik_arg():
+    """', ik' for intrinsics that take a kind (int, nint, floor, ...), or ''."""
+    return ", ik" if INT64 else ""
+
+
+def ikify(text):
+    """Declarations 'integer, ...' / 'integer :: ...' in fixed code (helpers,
+    helper types) as integer(ik), when integers are 64-bit."""
+    if not INT64:
+        return text
+    return re.sub(r"\binteger(\s*(?:,|::))", r"integer(ik)\1", text)
 
 TIMER_TYPE = """\
 type :: j2f_timer
@@ -5986,7 +6003,7 @@ class Translator:
                 op = "+" if name == "sum" else "*"
                 update = f"{acc.fname} = {acc.fname} {op} {paren(val, P_MUL + 0.5)}"
             else:
-                big = "huge(1.0_dp)" if t.base == "real" else "huge(0)"
+                big = "huge(1.0_dp)" if t.base == "real" else ("huge(0_ik)" if INT64 else "huge(0)")
                 init = f"-{big}" if name == "maximum" else big
                 fn = "max" if name == "maximum" else "min"
                 update = f"{acc.fname} = {fn}({acc.fname}, {val.code})"
@@ -6282,6 +6299,10 @@ class Translator:
                                         for q, t in zip(pt, (a.ty, b.ty))):
                     rt = m.ret_ty if m.ret_ty is not None and m.ret_ty.known else UNK
                     a, b = self.expr(ctx, pos[0]), self.expr(ctx, pos[1])
+                    if INT64:
+                        # an integer operand of the kind the operator function takes
+                        a, b = (E(to_ik(e.code), e.ty, e.prec) if e.ty.base == "integer" and e.ty.rank == 0
+                                and int_class(e.code) == "D" else e for e in (a, b))
                     prec = {"+": P_ADD, "-": P_ADD, "*": P_MUL, "/": P_MUL, "**": P_POW}.get(fop, P_CMP)
                     return E(f"{paren(a, prec)} {fop} {paren(b, prec + 0.5)}", rt, prec)
         return None
@@ -6959,8 +6980,8 @@ class Translator:
                 if f == "nint" and e.ty.base == "real":
                     # Julia rounds half to even
                     self.helpers.add("j2f_round")
-                    return E(f"int(j2f_round({e.code}))", INT.r(e.ty.rank))
-                return E(f"{f}({e.code})", INT.r(e.ty.rank))
+                    return E(f"int(j2f_round({e.code}){ik_arg()})", INT.r(e.ty.rank))
+                return E(f"{f}({e.code}{ik_arg()})", INT.r(e.ty.rank))
             pos = pos[1:]
         e = self.expr(ctx, pos[0])
         if e.ty.base == "integer":
@@ -7046,7 +7067,7 @@ class Translator:
         if t is not None and t.base == "real":
             self.uses_ieee = True
             return E("ieee_value(0.0_dp, ieee_positive_inf)", REAL)
-        return E("huge(0)", INT)
+        return E("huge(0_ik)" if INT64 else "huge(0)", INT)
 
     def f_typemin(self, ctx, pos, kw):
         where = ctx.proc.where if ctx.proc else {}
@@ -7054,7 +7075,7 @@ class Translator:
         if t is not None and t.base == "real":
             self.uses_ieee = True
             return E("ieee_value(0.0_dp, ieee_negative_inf)", REAL)
-        return E("(-huge(0) - 1)", INT)
+        return E("(-huge(0_ik) - 1)" if INT64 else "(-huge(0) - 1)", INT)
 
     def f_sqrt(self, ctx, pos, kw):
         e = as_real(self.expr(ctx, pos[0]))
@@ -8689,6 +8710,8 @@ end function {dn}_new""",
 
     # ---- output
     def translate(self):
+        global INT64
+        INT64 = getattr(self, "int64", True)
         key, ast = self.load(self.main_file)
         self.main_file = key
         self.collect(key, ast)
@@ -8808,12 +8831,14 @@ end function {dn}_new""",
         mod.append("implicit none")
         mod.append("private")
         mod.append(f"integer, parameter, public :: dp = {REAL_KINDS[self.real_kind]}")
+        if INT64:
+            mod.append("integer, parameter, public :: ik = selected_int_kind(18)   ! Julia's Int: 64 bits")
         if self.uses_pi:
             mod.append("real(dp), parameter, public :: pi = acos(-1.0_dp)")
         public = []
         if self.uses_sparse:
             mod.append("")
-            mod.extend(SPARSE_TYPE.split("\n"))
+            mod.extend(ikify(SPARSE_TYPE).split("\n"))
             public.extend(["sparse_csc", "j2f_sym_csc"])
         if getattr(self, "uses_timer", False):
             mod.append("")
@@ -8821,12 +8846,12 @@ end function {dn}_new""",
             public.append("j2f_timer")
         for dn in sorted(getattr(self, "fact_types", set())):
             mod.append("")
-            mod.extend(FACTORIZATIONS[dn][0].split("\n"))
+            mod.extend(ikify(FACTORIZATIONS[dn][0]).split("\n"))
             public.append(dn)
         if getattr(self, "uses_rational", False):
             mod.append("")
             mod.extend(["type :: j2f_rational", "   ! a Julia Rational{Int}, in lowest terms with den > 0",
-                        "   integer :: num = 0, den = 1", "end type j2f_rational"])
+                        ikify("   integer :: num = 0, den = 1"), "end type j2f_rational"])
             public.append("j2f_rational")
             if "j2f_rat_ops" in self.helpers:
                 for fop, fn in (("+", "add"), ("-", "sub"), ("*", "mul"), ("/", "div"), ("==", "eq"),
@@ -8837,7 +8862,8 @@ end function {dn}_new""",
         if getattr(self, "uses_iobuf", False):
             mod.append("")
             mod.extend(["type :: j2f_iobuf", "   ! a Julia IOBuffer: its text and the read position",
-                        "   character(len=:), allocatable :: s", "   integer :: pos = 1", "end type j2f_iobuf"])
+                        "   character(len=:), allocatable :: s", ikify("   integer :: pos = 1"),
+                        "end type j2f_iobuf"])
             public.append("j2f_iobuf")
         if getattr(self, "uses_rng", False) or "j2f_rng_new" in self.helpers:
             mod.append("")
@@ -8869,7 +8895,7 @@ end function {dn}_new""",
             public.append("j2f_string")
         if self.uses_unit_range:
             mod.append("")
-            mod.extend(UNIT_RANGE_TYPE.split("\n"))
+            mod.extend(ikify(UNIT_RANGE_TYPE).split("\n"))
             public.append("j2f_unit_range")
         for st in self.structs.values():
             public.append(st.fname)
@@ -8927,7 +8953,7 @@ end function {dn}_new""",
                 mod.extend("   " + x for x in ifaces)
                 mod.append("end interface")
             contains = list(extra)
-        helpers = [j2f_helpers.HELPERS[h] for h in sorted(self.helpers)]
+        helpers = [ikify(j2f_helpers.HELPERS[h]) for h in sorted(self.helpers)]
         if contains or helpers:
             mod.append("")
             mod.append("contains")
@@ -8948,6 +8974,15 @@ end function {dn}_new""",
                                    j2f_helpers.HELPERS[h], re.M)
                 names.extend(found or [h])
             mod.insert(idx + 2, "public :: " + ", ".join(dict.fromkeys(names)))
+        if INT64:
+            # integer kinds must match in calls, some intrinsics and array
+            # constructors: give default-kind integers there the kind ik
+            texts = [mod] + [lines for _, lines, _ in chunks] + ([main] if main is not None else [])
+            sigs = int_signatures(texts)
+            mod = fix_int_kinds(mod, sigs)
+            chunks = [(f, fix_int_kinds(lines, sigs), q) for f, lines, q in chunks]
+            if main is not None:
+                main = fix_int_kinds(main, sigs)
         if self.split:
             files = {f"{self.module_name}.f90": finish_lines(mod)}
             by_file = {}
@@ -9624,7 +9659,7 @@ def convert_to(e, t, explicit=False):
     if t.base == "real" and e.ty.base in ("integer", "logical"):
         return as_real(e)
     if t.base == "integer" and e.ty.base == "real" and explicit:
-        return E(f"int({e.code})", INT.r(e.ty.rank))
+        return E(f"int({e.code}{ik_arg()})", INT.r(e.ty.rank))
     if t.base == "complex" and e.ty.base in ("real", "integer"):
         return E(f"cmplx({e.code}, kind=dp)", CPLX.r(e.ty.rank))
     if t.base == "logical" and e.ty.base == "integer" and explicit:
@@ -9946,6 +9981,370 @@ def loop_aliases(body):
     return out
 
 
+# --------------------------------------------------------------------------
+# Integer kinds (64-bit integers): a pass over the generated code
+# --------------------------------------------------------------------------
+
+# intrinsics whose integer result has the default kind (without kind=)
+DEFAULT_INT_FUNCS = {"size", "len", "len_trim", "index", "scan", "verify", "count", "iachar",
+                     "ichar", "lbound", "ubound", "maxloc", "minloc", "findloc", "popcnt", "leadz",
+                     "trailz", "command_argument_count", "shape", "kind", "digits", "range",
+                     "precision", "rank", "bit_size", "int", "nint", "floor", "ceiling", "exponent",
+                     "selected_int_kind", "selected_real_kind"}
+# intrinsics whose result has the kind of their first argument
+KIND_OF_FIRST = {"reshape", "transpose", "spread", "pack", "unpack", "cshift", "eoshift", "maxval",
+                 "minval", "sum", "product", "abs", "matmul", "dot_product", "merge"}
+# intrinsics whose integer arguments must have one kind
+SAME_KIND_FUNCS = {"mod", "modulo", "max", "min", "sign", "dim", "iand", "ior", "ieor", "merge"}
+
+
+def join_continuations(lines):
+    """Statements on one line each (continuations joined), comments kept."""
+    out, cur = [], None
+    for ln in lines:
+        if cur is not None:
+            cur += " " + ln.strip().lstrip("&").strip()
+        else:
+            cur = ln
+        if not ln.lstrip().startswith("!") and re.search(r"&\s*$", strip_comment(cur)):
+            cur = re.sub(r"\s*&\s*$", "", strip_comment(cur))
+            continue
+        out.append(cur)
+        cur = None
+    if cur is not None:
+        out.append(cur)
+    return out
+
+
+def strip_comment(ln):
+    """ln without a trailing ! comment (not inside a string)."""
+    q = None
+    for i, c in enumerate(ln):
+        if q:
+            if c == q:
+                q = None
+        elif c in "\"'":
+            q = c
+        elif c == "!":
+            return ln[:i].rstrip()
+    return ln
+
+
+def split_args(text):
+    """Arguments of an argument list text (without the parentheses)."""
+    args, depth, q, cur = [], 0, None, ""
+    for c in text:
+        if q:
+            cur += c
+            if c == q:
+                q = None
+            continue
+        if c in "\"'":
+            q = c
+        elif c in "([":
+            depth += 1
+        elif c in ")]":
+            depth -= 1
+        elif c == "," and depth == 0:
+            args.append(cur)
+            cur = ""
+            continue
+        cur += c
+    args.append(cur)
+    return args
+
+
+def matching(text, i):
+    """Index of the bracket closing the one at text[i]."""
+    open_c = text[i]
+    close_c = ")" if open_c == "(" else "]"
+    depth, q = 0, None
+    for k in range(i, len(text)):
+        c = text[k]
+        if q:
+            if c == q:
+                q = None
+            continue
+        if c in "\"'":
+            q = c
+        elif c in "([":
+            depth += 1
+        elif c in ")]":
+            depth -= 1
+            if depth == 0:
+                return k
+    return len(text) - 1
+
+
+def int_class(expr):
+    """'D' for an integer expression of the default kind (literals and
+    default-kind intrinsics only), 'R' for a real, logical or character one,
+    'K' otherwise (it involves variables or functions: integer(ik) if
+    integer)."""
+    t = expr.strip()
+    if not t:
+        return "K"
+    if re.fullmatch(r"[+-]?\d+", t):
+        return "D"
+    if re.fullmatch(r"[+-]?\d+_\w+", t):
+        return "K"
+    if t[0] in "\"'" or re.search(r"\.(true|false|and|or|not|eqv|neqv)\.", t, re.I):
+        return "R"
+    if t.startswith("[") and matching(t, 0) == len(t) - 1:
+        inner = t[1:-1]
+        if "::" in inner.split("(")[0]:
+            return "K"
+        cls = [int_class(a) for a in split_args(inner)]
+        return "D" if cls and all(c == "D" for c in cls) else ("R" if "R" in cls else "K")
+    classes = []
+    i = 0
+    while i < len(t):
+        c = t[i]
+        if c.isspace() or c in "+-*/":
+            i += 1
+            continue
+        if c in "\"'":
+            return "R"
+        if c == "(":
+            j = matching(t, i)
+            classes.append(int_class(t[i + 1:j]))
+            i = j + 1
+            continue
+        if c == "[":
+            j = matching(t, i)
+            classes.append(int_class(t[i:j + 1]))
+            i = j + 1
+            continue
+        mt = re.match(r"\d+(\.\d*)?([eEdD][+-]?\d+)?(_\w+)?|\.\d+([eEdD][+-]?\d+)?(_\w+)?", t[i:])
+        if mt and mt.group(0):
+            num = mt.group(0)
+            classes.append("R" if re.search(r"[.eEdD]|_dp", num) else ("K" if "_" in num else "D"))
+            i += len(num)
+            continue
+        mt = re.match(r"[A-Za-z_]\w*", t[i:])
+        if mt:
+            name = mt.group(0)
+            j = i + len(name)
+            while j < len(t) and t[j] == " ":
+                j += 1
+            if j < len(t) and t[j] == "(":
+                k = matching(t, j)
+                args = t[j + 1:k]
+                if name.lower() in DEFAULT_INT_FUNCS and not re.search(r"\bkind\s*=", args):
+                    classes.append("D")
+                elif name.lower() in KIND_OF_FIRST and args.strip():
+                    classes.append(int_class(split_args(args)[0]))
+                elif name.lower() in ("real", "dble", "cmplx", "sqrt", "exp", "log", "sin", "cos", "abs"):
+                    classes.append("R" if name.lower() != "abs" else "K")
+                else:
+                    classes.append("K")
+                i = k + 1
+                # component of a function result or element: %x
+                while i < len(t) and t[i] == "%":
+                    mt2 = re.match(r"%\w+", t[i:])
+                    i += len(mt2.group(0))
+                    if i < len(t) and t[i] == "(":
+                        i = matching(t, i) + 1
+                continue
+            classes.append("K")
+            i = j
+            while i < len(t) and t[i] == "%":
+                mt2 = re.match(r"%\w+", t[i:])
+                i += len(mt2.group(0))
+                if i < len(t) and t[i] == "(":
+                    i = matching(t, i) + 1
+            continue
+        i += 1
+    if "R" in classes:
+        return "R"
+    if "K" in classes or not classes:
+        return "K"
+    return "D"
+
+
+def to_ik(arg):
+    """A default-kind integer expression as integer(ik)."""
+    lead = arg[:len(arg) - len(arg.lstrip())]
+    t = arg.strip()
+    if re.fullmatch(r"[+-]?\d+", t):
+        return f"{lead}{t}_ik"
+    if t.startswith("[") and matching(t, 0) == len(t) - 1:
+        return f"{lead}[integer(ik) :: {t[1:-1].strip()}]"
+    return f"{lead}int({t}, ik)"
+
+
+def int_signatures(texts):
+    """{name: [(dummy names, set of integer dummies, passed-object?)]} for
+    every procedure in the generated texts, with type-bound bindings and
+    generic interfaces mapped to their specific procedures."""
+    procs, bindings, generics = {}, {}, {}
+    for lines in texts:
+        lines = join_continuations(lines)
+        k = 0
+        while k < len(lines):
+            ln = strip_comment(lines[k])
+            mt = re.match(r"\s*(?:(?:pure|elemental|recursive|impure|module)\s+)*(function|subroutine)\s+(\w+)"
+                          r"\s*\(([^)]*)\)", ln, re.I)
+            if mt and not re.match(r"\s*end\b", ln, re.I):
+                kind, name, dummies = mt.group(1), mt.group(2).lower(), [
+                    d.strip().lower() for d in mt.group(3).split(",") if d.strip()]
+                ints = set()
+                j = k + 1
+                while j < len(lines) and not re.match(rf"\s*end\s+{kind}\b", lines[j], re.I):
+                    d = strip_comment(lines[j])
+                    m2 = re.match(r"\s*integer\s*\(\s*ik\s*\)[^:]*::(.*)", d, re.I)
+                    if m2:
+                        for part in split_args(m2.group(1)):
+                            nm = re.match(r"\s*(\w+)", part)
+                            if nm:
+                                ints.add(nm.group(1).lower())
+                    j += 1
+                procs[name] = (dummies, ints & set(dummies))
+                k = j
+                continue
+            mt = re.match(r"\s*procedure\s*::\s*(\w+)\s*=>\s*(\w+)", ln, re.I)
+            if mt:
+                bindings.setdefault(mt.group(1).lower(), []).append(mt.group(2).lower())
+            mt = re.match(r"\s*interface\s+(\w+)\s*$", ln, re.I)
+            if mt:
+                g = mt.group(1).lower()
+                j = k + 1
+                while j < len(lines) and not re.match(r"\s*end\s+interface", lines[j], re.I):
+                    m2 = re.match(r"\s*module\s+procedure\s+(.*)", lines[j], re.I)
+                    if m2:
+                        generics.setdefault(g, []).extend(x.strip().lower() for x in m2.group(1).split(","))
+                    j += 1
+                k = j
+            k += 1
+    sigs = {}
+    for name, sig in procs.items():
+        sigs.setdefault(name, []).append((sig[0], sig[1], False))
+    for g, specs in generics.items():
+        for sp in specs:
+            if sp in procs:
+                sigs.setdefault(g, []).append((procs[sp][0], procs[sp][1], False))
+    for b, specs in bindings.items():
+        for sp in specs:
+            if sp in procs:
+                sigs.setdefault("%" + b, []).append((procs[sp][0], procs[sp][1], True))
+    return sigs
+
+
+def fix_args(name, args, sigs):
+    """Arguments of a call of name with default-kind integers given to
+    integer(ik) dummies converted."""
+    specs = sigs.get(name)
+    if not specs:
+        return args
+    out = []
+    for k, a in enumerate(args):
+        mt = re.match(r"(\s*)(\w+)(\s*=)(?!=)(.*)$", a, re.S)
+        if mt:
+            kwname = mt.group(2).lower()
+            is_int = any(kwname in ints for _, ints, _ in specs)
+            if is_int and int_class(mt.group(4)) == "D":
+                a = mt.group(1) + mt.group(2) + mt.group(3) + to_ik(mt.group(4))
+        else:
+            is_int = False
+            for dummies, ints, passed in specs:
+                pos = k + (1 if passed else 0)
+                if pos < len(dummies) and dummies[pos] in ints:
+                    is_int = True
+            if is_int and int_class(a) == "D":
+                a = to_ik(a)
+        out.append(a)
+    return out
+
+
+def fix_same_kind(name, args):
+    """mod/max/min/...: when integer arguments mix kinds, the default-kind ones
+    as integer(ik)."""
+    n = len(args) if name != "merge" else 2
+    cls = [int_class(a) for a in args[:n]]
+    if "R" in cls or "K" not in cls or "D" not in cls:
+        return args
+    return [to_ik(a) if k < n and cls[k] == "D" else a for k, a in enumerate(args)]
+
+
+def fix_text(t, sigs):
+    """Statement text t with integer kinds made to match."""
+    out, i = [], 0
+    while i < len(t):
+        c = t[i]
+        if c in "\"'":
+            j = i + 1
+            while j < len(t) and t[j] != c:
+                j += 1
+            out.append(t[i:j + 1])
+            i = j + 1
+            continue
+        if c == "!":
+            out.append(t[i:])
+            break
+        if c == "[":
+            j = matching(t, i)
+            inner = t[i + 1:j]
+            if "::" in inner.split("(")[0]:
+                out.append("[" + fix_text(inner, sigs) + "]")
+            else:
+                elems = [fix_text(e, sigs) for e in split_args(inner)]
+                cls = [int_class(e) for e in elems]
+                if "R" not in cls and "D" in cls and "K" in cls:
+                    elems = [to_ik(e) if cl == "D" else e for e, cl in zip(elems, cls)]
+                out.append("[" + ",".join(elems) + "]")
+            i = j + 1
+            continue
+        mt = re.match(r"[A-Za-z_]\w*", t[i:]) if (c.isalpha() or c == "_") and (
+            i == 0 or not (t[i - 1].isalnum() or t[i - 1] in "_.")) else None
+        if mt:
+            name = mt.group(0)
+            j = i + len(name)
+            k = j
+            while k < len(t) and t[k] == " ":
+                k += 1
+            if k < len(t) and t[k] == "(":
+                e = matching(t, k)
+                args = [fix_text(a, sigs) for a in split_args(t[k + 1:e])]
+                key = name.lower()
+                if i > 0 and t[i - 1] == "%":
+                    args = fix_args("%" + key, args, sigs)
+                elif key in sigs:
+                    args = fix_args(key, args, sigs)
+                elif key in SAME_KIND_FUNCS:
+                    args = fix_same_kind(key, args)
+                elif key == "allocate":
+                    # source=0 for an integer array: of its kind
+                    args = [re.sub(r"(\bsource\s*=\s*)([+-]?\d+)\s*$", r"\1\2_ik", x) for x in args]
+                out.append(name + t[j:k] + "(" + ",".join(args) + ")")
+                i = e + 1
+                continue
+            out.append(name)
+            i = j
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def fix_int_kinds(lines, sigs):
+    """The generated lines with integer kinds made to match where Fortran
+    needs it (see int_class): calls, mod/max/min/..., array constructors."""
+    out = []
+    for ln in join_continuations(lines):
+        s = ln.lstrip()
+        if s.startswith("!") or not s or re.match(r"(?i)(end|contains|implicit|use|module|program|"
+                                                   r"submodule|interface|private|public|type\s*::|"
+                                                   r"type\s*,)", s):
+            out.append(ln)
+            continue
+        if "::" in strip_comment(ln) and not re.match(r"(?i)\s*(print|write|read|allocate|call)\b", ln) \
+                and re.match(r"(?i)\s*(integer|real|logical|complex|character|type|class|procedure)\b", ln):
+            # a declaration: only initializers can need it
+            out.append(ln)
+            continue
+        out.append(fix_text(ln, sigs))
+    return out
+
 def finish_lines(lines, width=132):
     """Join output lines into text: split long statements with continuations
     and long comments into several comment lines (Fortran's line limit is
@@ -10075,6 +10474,8 @@ def main(argv=None):
                     help="write one Fortran file per Julia file into DIR: a module with the "
                          "types, constants and procedure interfaces, and a submodule per "
                          "Julia file with its procedures (plus main.f90 for top-level code)")
+    ap.add_argument("--int32", action="store_true",
+                    help="translate Julia Int as default integer instead of a 64-bit integer(ik)")
     ap.add_argument("--real-kind", choices=sorted(REAL_KINDS), default="double",
                     help="kind of real(dp) (Julia Float64 maps to double)")
     ap.add_argument("--replace", action="append", default=[], metavar="NAME=PROC",
@@ -10088,6 +10489,7 @@ def main(argv=None):
     tr.only = args.only
     tr.exclude = args.exclude
     tr.real_kind = args.real_kind
+    tr.int64 = not args.int32
     tr.replace = dict(r.split("=", 1) for r in args.replace)
     tr.split = bool(args.split)
     if args.infer is not None:
