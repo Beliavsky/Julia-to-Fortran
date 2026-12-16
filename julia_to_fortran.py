@@ -71,13 +71,35 @@ def infer_types(julia, script, modules=()):
     return out
 
 
+AST_CACHE = HERE / "build" / "ast_cache"
+
+
 def dump_ast(julia, path):
-    cmd = [julia, "--startup-file=no", "--history-file=no",
-           str(HERE / "jl_dump_ast.jl"), str(path)]
+    """The syntax tree (and comments) of a Julia file, parsed by Julia. Kept in
+    build/ast_cache by the hash of the file and of jl_dump_ast.jl, as
+    starting Julia for each file of a package dominates repeated runs."""
+    import hashlib
+    dumper = HERE / "jl_dump_ast.jl"
+    h = hashlib.sha1(Path(path).read_bytes() + dumper.read_bytes()).hexdigest()
+    cached = AST_CACHE / f"{h}.json"
+    if cached.exists():
+        try:
+            return json.loads(cached.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            pass
+    cmd = [julia, "--startup-file=no", "--history-file=no", str(dumper), str(path)]
     r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
     if r.returncode != 0:
         raise SystemExit(f"julia failed to parse {path}:\n{r.stderr}")
-    return json.loads(r.stdout)
+    d = json.loads(r.stdout)
+    try:
+        AST_CACHE.mkdir(parents=True, exist_ok=True)
+        tmp = cached.with_suffix(f".{os.getpid()}.tmp")
+        tmp.write_text(r.stdout, encoding="utf-8")
+        os.replace(tmp, cached)
+    except OSError:
+        pass
+    return d
 
 
 # --------------------------------------------------------------------------
@@ -125,6 +147,21 @@ def stmts_of(n):
 
 def real_stmts(n):
     return [s for s in stmts_of(n) if not is_line(s)]
+
+
+# IrrationalConstants.jl (used by SpecialFunctions, StatsFuns ...) and
+# Base.MathConstants: Fortran expressions of real(dp) values
+IRRATIONALS = {
+    "twoπ": "2 * pi", "fourπ": "4 * pi", "halfπ": "pi / 2", "quartπ": "pi / 4",
+    "invπ": "1 / pi", "twoinvπ": "2 / pi", "fourinvπ": "4 / pi", "inv2π": "1 / (2 * pi)",
+    "inv4π": "1 / (4 * pi)", "sqrt2": "sqrt(2.0_dp)", "sqrt3": "sqrt(3.0_dp)", "sqrtπ": "sqrt(pi)",
+    "sqrt2π": "sqrt(2 * pi)", "sqrt4π": "sqrt(4 * pi)", "sqrthalfπ": "sqrt(pi / 2)",
+    "invsqrt2": "1 / sqrt(2.0_dp)", "invsqrtπ": "1 / sqrt(pi)", "invsqrt2π": "1 / sqrt(2 * pi)",
+    "loghalf": "log(0.5_dp)", "logtwo": "log(2.0_dp)", "logten": "log(10.0_dp)", "logπ": "log(pi)",
+    "log2π": "log(2 * pi)", "log4π": "log(4 * pi)", "γ": "0.57721566490153286_dp",
+    "eulergamma": "0.57721566490153286_dp", "golden": "(1 + sqrt(5.0_dp)) / 2",
+    "φ": "(1 + sqrt(5.0_dp)) / 2", "catalan": "0.91596559417721901_dp",
+}
 
 
 def horner(x, coefs):
@@ -990,6 +1027,8 @@ class Translator:
         self.debug = False
         self.only = []           # glob patterns of included files to keep
         self.exclude = []        # glob patterns of included files to skip
+        self.prune = False       # keep only procedures the main program needs
+        self.drop = set()        # Fortran procedures to leave out of their generics (--drop)
         self.includes_only = False
 
     # ---- input
@@ -1514,6 +1553,8 @@ class Translator:
         """Ty for a Julia type expression, or None if unknown."""
         if n is None:
             return None
+        if call_name(n) in ("eltype", "typeof", "promote_type", "float", "real", "complex", "widen"):
+            return self.type_call(n, where)
         if is_sym(n):
             s = n["s"]
             if s in where:
@@ -3087,6 +3128,7 @@ class Translator:
         # types peeked in one statement stay valid until it ends (a statement
         # nested in it may change them: the enclosing one starts afresh)
         ctx.peek_store = {}
+        self.cur_ctx = ctx
         try:
             self.stmt_(ctx, s, is_last)
         except RecursionError:
@@ -3854,6 +3896,16 @@ class Translator:
         if is_sym(lhs) and call_name(rhs) == "typeof" and ctx.proc is not None \
                 and self.typeof_only_tested(ctx.proc.body, lhs["s"]):
             return   # typeT = typeof(x), used only in tests that become select type
+        if is_sym(lhs) and ctx.proc is not None and lhs["s"] not in ctx.vars \
+                and assignment_count(ctx.proc.body, lhs["s"]) == 1 \
+                and self.is_type_node(rhs, ctx.proc.where) and not is_expr(rhs, "curly") \
+                and not (is_sym(rhs) and rhs["s"] not in ctx.proc.where and rhs["s"] not in FLOAT_NAMES
+                         and rhs["s"] not in INT_NAMES):
+            # T = eltype(x), T = Float64 ...: a type for zero(T), T(x), eps(T)
+            t = self.type_of_typenode(rhs, ctx.proc.where)
+            if t is not None:
+                ctx.proc.where[lhs["s"]] = t.elem() if call_name(rhs) == "eltype" or t.rank == 0 else t
+                return
         if is_expr(lhs, "::"):
             t = self.type_of_typenode(A(lhs)[1], ctx.proc.where if ctx.proc else {})
             if is_sym(A(lhs)[0]):
@@ -4028,6 +4080,18 @@ class Translator:
 
     def tuple_assign(self, ctx, targets, rhs):
         cn = call_name(rhs)
+        if cn == "promote" and len(A(rhs)) - 1 == len(targets) \
+                and not any(is_expr(x, "...") for x in A(rhs)[1:]):
+            # u, v = promote(a, b): the values converted to their common type
+            es = [self.expr(ctx, x) for x in A(rhs)[1:]]
+            t = es[0].ty
+            for e in es[1:]:
+                t = promote(t, e.ty)
+            for tg, e in zip(targets, es):
+                if not is_sym(tg, "_"):
+                    tv = self.lhs(ctx, tg, t)
+                    ctx.emit(f"{tv.code} = {convert_to(e, t).code}")
+            return
         # m, n = size(A)
         if cn == "size" and len(A(rhs)) == 2:
             arr = self.expr(ctx, A(rhs)[1])
@@ -4322,7 +4386,52 @@ class Translator:
             s = n["s"]
             return (s in where or s in FLOAT_NAMES or s in INT_NAMES or s in ("Bool", "ComplexF64")
                     or s in self.type_aliases)
+        cn = call_name(n)
+        if cn in ("eltype", "typeof", "promote_type") and len(A(n)) >= 2:
+            return True
+        if cn in ("float", "real", "complex", "widen") and len(A(n)) == 2:
+            return self.is_type_node(A(n)[1], where)
         return is_expr(n, "curly")
+
+    def type_call(self, n, where):
+        """Ty of a type computed by a call (eltype(x), typeof(x),
+        promote_type(S, T), float(T), real(T)), or None."""
+        cn = call_name(n)
+        args = A(n)[1:]
+        ctx = getattr(self, "cur_ctx", None)
+
+        def of(x):
+            if self.is_type_node(x, where):
+                return self.type_of_typenode(x, where)
+            if ctx is None:
+                return None
+            t = self.peek(ctx, x).ty
+            return t if t.known else None
+        if cn == "eltype" and len(args) == 1:
+            t = of(args[0])
+            return t.elem() if t is not None else None
+        if cn == "typeof" and len(args) == 1:
+            return of(args[0])
+        if cn == "promote_type" and args:
+            ts = [of(x) for x in args]
+            if any(t is None for t in ts):
+                return None
+            t = ts[0]
+            for u in ts[1:]:
+                t = promote(t, u)
+            return t
+        if cn in ("float", "real", "complex", "widen") and len(args) == 1:
+            t = of(args[0])
+            if t is None:
+                return None
+            if cn == "complex":
+                return CPLX.r(t.rank)
+            if cn == "widen":
+                return t
+            if t.base == "complex" and cn == "float":
+                return t
+            return REAL.r(t.rank)
+        return None
 
     def dims_list(self, ctx, dims):
         if len(dims) == 1:
@@ -5155,6 +5264,11 @@ class Translator:
             return E("pi", REAL)
         if s == "ℯ":
             return E("exp(1.0_dp)", REAL)
+        if s in IRRATIONALS and ctx.lookup(s) is None and s not in self.consts:
+            # a constant of IrrationalConstants.jl (or Base.MathConstants)
+            if "pi" in IRRATIONALS[s]:
+                self.uses_pi = True
+            return E(f"({IRRATIONALS[s]})", REAL)
         if s == "true":
             return E(".true.", LOG)
         if s == "false":
@@ -8957,6 +9071,22 @@ end function {dn}_new""",
                 extra.append("")
                 extra.extend(self.push_helper(ab))
         self.helpers = j2f_helpers.closure(self.helpers)
+        texts = {}
+        for _, lines, obj in chunks:
+            if obj is not None and obj.fname:
+                texts[obj.fname.lower()] = (lines, obj)
+        generic_notes = []
+        for g in list(generics):
+            if self.drop:
+                left = [x for x in generics[g] if x.lower() not in self.drop]
+                if len(left) < len(generics[g]):
+                    generic_notes.append(f"! j2f: --drop left {', '.join(sorted(set(generics[g]) - set(left)))} "
+                                         f"out of generic {g}")
+                generics[g] = left
+            generics[g] = self.distinct_specifics(g, generics[g], texts, generic_notes)
+        self.pruned = set()
+        if self.prune and main is not None:
+            chunks = self.prune_chunks(chunks, generics, main, decl_lines, extra)
         self.mark_pure(chunks, generics)
         self.mark_recursive(chunks, generics)
         if not self.split:
@@ -9052,12 +9182,13 @@ end function {dn}_new""",
             if fam.stub:
                 public.append(fam.stub)
         for jn, c in self.consts.items():
-            public.append(c[0])
+            if c[0].lower() not in self.pruned:
+                public.append(c[0])
         for name, methods in self.procs.items():
             for m in methods:
-                if not m.generic:
+                if not m.generic and (m.fname or "").lower() not in self.pruned:
                     public.append(m.fname)
-        public.extend(generics)
+        public.extend(g for g, specs in generics.items() if specs)
         mod.extend(decl_lines)
         if gdecls:
             mod.append("")
@@ -9091,13 +9222,16 @@ end function {dn}_new""",
         if public:
             mod.extend(wrap_line("public :: " + ", ".join(dict.fromkeys(public))))
         for fop, ms in getattr(self, "op_overloads", {}).items():
-            names = [m.fname for m in ms if m.fname]
+            names = [m.fname for m in ms if m.fname and m.fname.lower() not in self.pruned]
             if names:
                 mod.append(f"public :: operator({fop})")
                 mod.append(f"interface operator({fop})")
                 mod.extend("   " + x for x in wrap_line("module procedure " + ", ".join(names)))
                 mod.append(f"end interface operator({fop})")
+        mod.extend(generic_notes)
         for g, specs in generics.items():
+            if not specs:
+                continue
             mod.append(f"interface {g}")
             mod.extend("   " + x for x in wrap_line("module procedure " + ", ".join(specs)))
             mod.append(f"end interface {g}")
@@ -9284,6 +9418,107 @@ end function {dn}_new""",
             p.pure = True
             lines = chunks[k][1]
             lines[0] = "pure " + lines[0]
+
+    def prune_chunks(self, chunks, generics, main, decl_lines, extra):
+        """--prune: only the procedures the main program uses, directly or
+        through others (plus those type definitions bind and operators
+        name), so that a package's translation compiles for the functions
+        a program calls even when other parts of it do not."""
+        index = {}
+        for k, (_, lines, obj) in enumerate(chunks):
+            if obj is not None and obj.fname:
+                index[obj.fname.lower()] = k
+        gmap = {g.lower(): [x.lower() for x in specs] for g, specs in generics.items()}
+
+        def names_in(lines):
+            text = "\n".join(strip_comment(ln) for ln in lines)
+            text = re.sub(r'"(?:[^"]|"")*"|\'(?:[^\']|\'\')*\'', '""', text)
+            return {t.lower() for t in re.findall(r"[A-Za-z]\w*", text)}
+        # constants: kept when kept code uses them (a table computed by
+        # package functions is translated only if it is needed)
+        cnames = {c[0].lower() for c in self.consts.values()}
+        const_line = {}
+        for k, ln in enumerate(decl_lines):
+            m = re.match(r"[^!]*\bparameter\s*::\s*(\w+)", ln, re.I)
+            if m and m.group(1).lower() in cnames:
+                const_line[m.group(1).lower()] = k
+        todo = names_in(main) | names_in([ln for k, ln in enumerate(decl_lines)
+                                          if k not in const_line.values()]) | names_in(extra)
+        kept_consts = set()
+        # an operator overload is needed when a value of its type is
+        ops = {}
+        for ms in getattr(self, "op_overloads", {}).values():
+            for m in ms:
+                if m.fname:
+                    ops[m.fname.lower()] = {(prm.ty.dname or "").lower() for prm in m.params
+                                            if prm.ty is not None and prm.ty.base == "derived"}
+        keep, seen = set(), set()
+        # names in code that runs or in type definitions (array bounds): not
+        # the type names in type definitions, for operator overloads
+        used = names_in(main)
+        type_text = names_in([ln for k, ln in enumerate(decl_lines) if k not in const_line.values()])
+        const_used = set(type_text)
+        while True:
+            while todo:
+                t = todo.pop()
+                if t in seen:
+                    continue
+                seen.add(t)
+                if t in gmap:
+                    todo |= set(gmap[t])
+                if t in index and t not in keep:
+                    keep.add(t)
+                    nm = names_in(chunks[index[t]][1])
+                    used |= nm
+                    todo |= nm
+            more = {f for f, tys in ops.items() if f not in seen and (not tys or tys & used)}
+            for c, k in const_line.items():
+                if c not in kept_consts and (c in used or c in const_used):
+                    kept_consts.add(c)
+                    nm = names_in([decl_lines[k]])
+                    used |= nm
+                    more |= nm - seen
+            if not more:
+                break
+            todo |= more
+        for c, k in const_line.items():
+            if c not in kept_consts:
+                decl_lines[k] = ""
+                self.pruned.add(c)
+        out = []
+        for k, (f, lines, obj) in enumerate(chunks):
+            if obj is not None and obj.fname and obj.fname.lower() not in keep:
+                self.pruned.add(obj.fname.lower())
+                if out and out[-1][2] is None:
+                    out[-1] = (out[-1][0], [], None)    # its comments
+                continue
+            out.append((f, lines, obj))
+        for g in generics:
+            generics[g] = [x for x in generics[g] if x.lower() not in self.pruned]
+        return out
+
+    def distinct_specifics(self, g, specs, texts, mod):
+        """The specific procedures of generic g that Fortran can tell apart.
+        Julia methods for Float64, Float32 and BigFloat (or Int and Int32)
+        all take real(dp) (integer(ik)) here: of methods with the same
+        non-optional dummy types and ranks, keep the one Julia would call
+        for Float64 and Int arguments."""
+        groups = {}
+        for sp in specs:
+            t = texts.get(sp.lower())
+            key = dummy_key(t[0]) if t else None
+            groups.setdefault(key if key is not None else ("#", sp), []).append(sp)
+        keep = []
+        for key, sps in groups.items():
+            if len(sps) == 1:
+                keep.append(sps[0])
+                continue
+            best = max(sps, key=lambda sp: (julia_match_score(texts[sp.lower()][1]), -sps.index(sp)))
+            keep.append(best)
+            dropped = [sp for sp in sps if sp != best]
+            mod.append(f"! j2f: {', '.join(dropped)} left out of generic {g}: the same Fortran "
+                       f"argument types as {best}")
+        return [sp for sp in specs if sp in keep]
 
     def binding_lines(self, obj):
         if not obj.bindings:
@@ -9688,6 +9923,9 @@ def static_path(n):
         return n
     if is_expr(n, "macrocall") and qname(A(n)[0]) == "@__DIR__":
         return "."
+    if is_expr(n, "macrocall") and qname(A(n)[0]) == "@raw_str":
+        strs = [x for x in A(n)[1:] if is_str(x)]
+        return strs[0] if strs else None
     if call_name(n) == "joinpath":
         parts = [static_path(x) for x in A(n)[1:]]
         if None in parts:
@@ -10338,6 +10576,67 @@ def to_ik(arg):
     return f"{lead}int({t}, ik)"
 
 
+# Julia argument types that the Fortran types stand for exactly, generally,
+# or not at all (another precision): which method of a generic to keep
+EXACT_TYPES = {"Float64", "Int", "Int64", "ComplexF64", "Bool", "String"}
+LOSSY_TYPES = {"Float32", "Float16", "BigFloat", "BigInt", "Int32", "Int16", "Int8", "UInt", "UInt64",
+               "UInt32", "UInt16", "UInt8", "Int128", "UInt128", "ComplexF32", "ComplexF16"}
+
+
+def julia_match_score(proc):
+    """How well a method's Julia argument types match Float64/Int arguments."""
+    score = 0
+    for prm in proc.params:
+        if prm.keyword:
+            continue
+        names = {x["s"] for x in walk(prm.tynode) if is_sym(x)} if prm.tynode is not None else set()
+        names |= {(q or "") for q in [qname(x) for x in walk(prm.tynode) if is_expr(x, ".")]} \
+            if prm.tynode is not None else set()
+        if names & LOSSY_TYPES:
+            score -= 10
+        elif names & EXACT_TYPES:
+            score += 2
+        else:
+            score += 1
+    return score
+
+
+def dummy_key(lines):
+    """(type, rank) of each non-optional dummy argument of a generated
+    procedure, in order, or None if the header cannot be read."""
+    lines = join_continuations([ln for ln in lines if ln.strip()])
+    head = next((ln for ln in lines if re.match(
+        r"\s*(?:(?:pure|elemental|recursive|impure|module)\s+)*(function|subroutine)\s+\w+\s*\(", ln, re.I)), None)
+    if head is None:
+        return None
+    m = re.search(r"\(([^)]*)\)", head)
+    dummies = [d.strip().lower() for d in m.group(1).split(",") if d.strip()]
+    decl = {}
+    for ln in lines:
+        ln = strip_comment(ln)
+        if "::" not in ln or "intent" not in ln.lower() and "procedure" not in ln.lower():
+            continue
+        spec, names = ln.split("::", 1)
+        if "optional" in spec.lower():
+            opt = True
+        else:
+            opt = False
+        tspec = re.sub(r",\s*(intent\s*\([^)]*\)|optional|target|value|contiguous|allocatable|pointer)",
+                       "", spec.strip(), flags=re.I).lower().replace(" ", "")
+        for part in split_args(names):
+            nm = re.match(r"\s*(\w+)\s*(\(([^)]*)\))?", part)
+            if nm:
+                rank = len(split_args(nm.group(3))) if nm.group(3) else 0
+                decl[nm.group(1).lower()] = (tspec, rank, opt)
+    key = []
+    for d in dummies:
+        if d not in decl:
+            return None
+        if not decl[d][2]:
+            key.append(decl[d][:2])
+    return tuple(key)
+
+
 def int_signatures(texts):
     """{name: [(dummy names, set of integer dummies, passed-object?)]} for
     every procedure in the generated texts, with type-bound bindings and
@@ -10639,6 +10938,14 @@ def main(argv=None):
                     help="write one Fortran file per Julia file into DIR: a module with the "
                          "types, constants and procedure interfaces, and a submodule per "
                          "Julia file with its procedures (plus main.f90 for top-level code)")
+    ap.add_argument("--prune", action="store_true",
+                    help="keep only the procedures the top-level code calls, directly or "
+                         "through others (to use part of a package whose translation does not "
+                         "all compile)")
+    ap.add_argument("--drop", action="append", default=[], metavar="PROC",
+                    help="leave the Fortran procedure PROC (a specific of a generic, such as a "
+                         "method for complex arguments that does not compile) out of its generic "
+                         "interface; with --prune it is then not translated; may be repeated")
     ap.add_argument("--int32", action="store_true",
                     help="translate Julia Int as default integer instead of a 64-bit integer(ik)")
     ap.add_argument("--real-kind", choices=sorted(REAL_KINDS), default="double",
@@ -10653,6 +10960,8 @@ def main(argv=None):
     tr.debug = args.debug
     tr.only = args.only
     tr.exclude = args.exclude
+    tr.prune = args.prune
+    tr.drop = {d.lower() for d in args.drop}
     tr.real_kind = args.real_kind
     tr.int64 = not args.int32
     tr.replace = dict(r.split("=", 1) for r in args.replace)
